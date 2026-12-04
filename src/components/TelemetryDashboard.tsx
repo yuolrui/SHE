@@ -641,6 +641,64 @@ interface ThermalGuardSnapshot {
   racks: ThermalRackEntry[];
 }
 
+interface QRepeaterLinkEntry {
+  hop_a: string;
+  hop_b: string;
+  fidelity_bps: number;
+  bell_pairs_sec: number;
+  state: string;
+}
+
+interface QRepeaterSnapshot {
+  module: string;
+  version: string;
+  broker_id: string;
+  swaps_completed: number;
+  swaps_rejected: number;
+  last_fidelity_bps: number;
+  last_hop_a: string;
+  last_hop_b: string;
+  links: QRepeaterLinkEntry[];
+}
+
+interface PhotonicSlotEntry {
+  slot_idx: number;
+  lane_name: string;
+  slot_ns: number;
+  workload_id: number;
+  jitter_ps: number;
+}
+
+interface PhotonicSchedSnapshot {
+  module: string;
+  version: string;
+  kernel_id: string;
+  ticks_scheduled: number;
+  ticks_rejected: number;
+  last_slot_ns: number;
+  last_workload_id: number;
+  last_jitter_ps: number;
+  slots: PhotonicSlotEntry[];
+}
+
+interface VerifiableAiReceiptEntry {
+  seq: number;
+  model_id: string;
+  prompt_hash: string;
+  receipt_hex: string;
+}
+
+interface VerifiableAiSnapshot {
+  module: string;
+  version: string;
+  prover_id: string;
+  receipts_issued: number;
+  receipts_rejected: number;
+  last_model_id: string;
+  latest_receipt_hex: string;
+  receipts: VerifiableAiReceiptEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -723,6 +781,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [zkOptical, setZkOptical] = useState<ZkOpticalSnapshot | null>(null);
   const [sovereignMigrate, setSovereignMigrate] = useState<SovereignMigrateSnapshot | null>(null);
   const [thermalGuard, setThermalGuard] = useState<ThermalGuardSnapshot | null>(null);
+  const [qRepeater, setQRepeater] = useState<QRepeaterSnapshot | null>(null);
+  const [photonicSched, setPhotonicSched] = useState<PhotonicSchedSnapshot | null>(null);
+  const [verifiableAi, setVerifiableAi] = useState<VerifiableAiSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -733,7 +794,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -773,6 +834,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<ZkOpticalSnapshot>('/zk-optical-status?json=1'),
         queryCEngine<SovereignMigrateSnapshot>('/sovereign-migrate-status?json=1'),
         queryCEngine<ThermalGuardSnapshot>('/thermal-guard-status?json=1'),
+        queryCEngine<QRepeaterSnapshot>('/qrepeater-status?json=1'),
+        queryCEngine<PhotonicSchedSnapshot>('/photonic-sched-status?json=1'),
+        queryCEngine<VerifiableAiSnapshot>('/verifiable-ai-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -830,6 +894,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (zkoRes.data) setZkOptical(zkoRes.data);
       if (smRes.data) setSovereignMigrate(smRes.data);
       if (tgRes.data) setThermalGuard(tgRes.data);
+      if (qrRes.data) setQRepeater(qrRes.data);
+      if (pschRes.data) setPhotonicSched(pschRes.data);
+      if (vaiRes.data) setVerifiableAi(vaiRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1099,6 +1166,26 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase26 = async () => {
+    setIsActionRunning(true);
+    setActionBanner(null);
+    try {
+      const [qrRes, pschRes, vaiRes] = await Promise.all([
+        queryCEngine<{ hop_a: string; hop_b: string; fidelity_bps: number }>('/qrepeater/swap?hop_a=leo-relay-01&hop_b=lunar-l1-hub'),
+        queryCEngine<{ slot_ns: number; workload_id: number; jitter_ps: number }>('/photonic-sched/tick?slot_ns=250&workload=4096'),
+        queryCEngine<{ model_id: string; receipt_hex: string }>('/verifiable-ai/attest?model=llama4-405b-fp8&hash=a1b2c3d4e5f6'),
+      ]);
+      if (qrRes.data && pschRes.data && vaiRes.data) {
+        setActionBanner(
+          `QRepeater ${qrRes.data.hop_a}<->${qrRes.data.hop_b} (${(qrRes.data.fidelity_bps / 100).toFixed(2)}%) · Photonic OS ${pschRes.data.slot_ns}ns (${pschRes.data.jitter_ps}ps jitter) · AI Receipt ${vaiRes.data.model_id} (${vaiRes.data.receipt_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -1284,6 +1371,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Zap className="w-3.5 h-3.5" />
             <span>ZK Optical · Migrate · Thermal</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase26}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-fuchsia-950 bg-fuchsia-300 hover:bg-fuchsia-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>QRepeater · Sched · AI Receipt</span>
           </button>
 
           <button
@@ -2655,6 +2751,100 @@ export const TelemetryDashboard: React.FC = () => {
                       <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-950/70 text-emerald-400 border border-emerald-800/70">
                         {rk.action}
                       </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 26: Cislunar Quantum Repeater, Photonic OS Scheduler & Verifiable AI Receipts */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Cislunar QRepeater &amp; Photonic OS (mod_qrepeater + mod_photonic_sched)
+              </h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {qRepeater ? `${qRepeater.broker_id} · ${qRepeater.swaps_completed.toLocaleString()} Bell swaps` : 'Loading Quantum Repeater...'}
+              </p>
+            </div>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-fuchsia-950 text-fuchsia-300 border border-fuchsia-800">
+              {photonicSched ? `${photonicSched.ticks_scheduled.toLocaleString()} Ticks` : '--'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs font-mono">
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">Latest Entanglement Swap</span>
+              <div className="text-sm font-bold text-fuchsia-300 truncate">
+                {qRepeater ? `${(qRepeater.last_fidelity_bps / 100).toFixed(2)}% Fidelity` : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500 truncate block">
+                {qRepeater ? `${qRepeater.last_hop_a} <-> ${qRepeater.last_hop_b}` : ''}
+              </span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">Photonic Kernel Jitter</span>
+              <div className="text-base font-bold text-emerald-400 tabular-nums">
+                {photonicSched ? `${photonicSched.last_jitter_ps} ps` : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500">
+                {photonicSched ? `Slot ${photonicSched.last_slot_ns}ns · W#${photonicSched.last_workload_id}` : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1.5 text-xs font-mono">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Active Photonic Slots</span>
+              <span className="text-fuchsia-300 truncate">
+                {photonicSched ? photonicSched.slots.map((s) => `S${s.slot_idx}:${s.lane_name}(${s.jitter_ps}ps)`).join(' · ') : '--'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Latest AI Receipt SHA-256</span>
+              <span className="text-emerald-300 truncate" title={verifiableAi?.latest_receipt_hex}>
+                {verifiableAi?.latest_receipt_hex || '--'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">Verifiable AI Inference Receipts (mod_verifiable_ai)</h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {verifiableAi ? `${verifiableAi.prover_id} · ${verifiableAi.receipts_rejected} tampered blocked` : 'Loading Verifiable AI...'}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-fuchsia-300 font-bold tabular-nums">
+              {verifiableAi ? `${verifiableAi.receipts_issued.toLocaleString()} attested` : '--'}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse font-mono text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 text-[11px]">
+                  <th className="px-4 py-2 font-medium">Seq</th>
+                  <th className="px-4 py-2 font-medium">Model ID</th>
+                  <th className="px-4 py-2 font-medium">Prompt Hash</th>
+                  <th className="px-4 py-2 font-medium text-right">Receipt SHA-256</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(verifiableAi?.receipts || []).map((rc) => (
+                  <tr key={rc.seq} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-fuchsia-300 font-bold">#{rc.seq}</td>
+                    <td className="px-4 py-2 text-slate-200">{rc.model_id}</td>
+                    <td className="px-4 py-2 text-sky-300">{rc.prompt_hash}</td>
+                    <td className="px-4 py-2 text-right text-emerald-300 truncate max-w-[140px]" title={rc.receipt_hex}>
+                      {rc.receipt_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

@@ -49,6 +49,9 @@
 #include "modules/mod_zk_optical.h"
 #include "modules/mod_sovereign_migrate.h"
 #include "modules/mod_thermal_guard.h"
+#include "modules/mod_qrepeater.h"
+#include "modules/mod_photonic_sched.h"
+#include "modules/mod_verifiable_ai.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -331,6 +334,18 @@ static void test_config_loader_and_plugins(void) {
     char tg_action[28] = {0};
     SHE_TEST_ASSERT(she_thermal_guard_check(1U, 64000U, 8200U, tg_action, sizeof(tg_action)) == 0 && strcmp(tg_action, "NOMINAL_COOLING") == 0, "Thermal Guard validates nominal cooling at 64C / 8.2kW");
     SHE_TEST_ASSERT(she_thermal_guard_check(0U, 120000U, 30000U, tg_action, sizeof(tg_action)) != 0 && strcmp(tg_action, "THERMAL_EMERGENCY_HALT") == 0, "chaos: Thermal Guard halts out-of-bounds rack/thermal/power spike");
+
+    uint32_t qr_fid = 0U;
+    SHE_TEST_ASSERT(she_qrepeater_swap("leo-relay-01", "lunar-l1-hub", &qr_fid) == 0 && qr_fid >= 9800U, "QRepeater swaps leo-relay-01 <-> lunar-l1-hub with fidelity >= 98%");
+    SHE_TEST_ASSERT(she_qrepeater_swap("rogue-intercept", "lunar-l1-hub", &qr_fid) != 0, "chaos: QRepeater rejects rogue/intercept repeater hop");
+
+    uint32_t sched_jitter = 0U;
+    SHE_TEST_ASSERT(she_photonic_sched_tick(250U, 4096ULL, &sched_jitter) == 0 && sched_jitter > 0U && sched_jitter < 100U, "Photonic Sched ticks 250ns slot for workload 4096 with sub-100ps jitter");
+    SHE_TEST_ASSERT(she_photonic_sched_tick(10U, 0ULL, &sched_jitter) != 0, "chaos: Photonic Sched rejects sub-minimum slot_ns or workload=0");
+
+    char vai_receipt[65] = {0};
+    SHE_TEST_ASSERT(she_verifiable_ai_attest("llama4-405b-fp8", "a1b2c3d4e5f6", vai_receipt, sizeof(vai_receipt)) == 0 && strlen(vai_receipt) == 64, "Verifiable AI emits chained 64-hex SHA-256 inference receipt");
+    SHE_TEST_ASSERT(she_verifiable_ai_attest("tamper-rogue-model", "unsigned", vai_receipt, sizeof(vai_receipt)) != 0, "chaos: Verifiable AI rejects tampered model or unsigned hash");
 }
 
 int main(void) {

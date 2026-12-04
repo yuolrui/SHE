@@ -1156,6 +1156,54 @@ const PRESETS = [
     desc: 'Validates Rack #1 64C / 8.2kW operating envelope under NOMINAL_COOLING.',
   },
   {
+    name: 'Quantum Repeater Status (/qrepeater-status)',
+    category: 'Phase 26',
+    method: 'GET',
+    path: '/qrepeater-status?json=1',
+    headers: {},
+    desc: 'Inspects cislunar multi-hop quantum repeater links, Bell-pair rates & fidelities.',
+  },
+  {
+    name: 'Entanglement Swap (/qrepeater/swap)',
+    category: 'Phase 26',
+    method: 'GET',
+    path: '/qrepeater/swap?hop_a=leo-relay-01&hop_b=lunar-l1-hub',
+    headers: {},
+    desc: 'Executes a Bell-pair entanglement swap across LEO and Lunar-L1 quantum repeaters.',
+  },
+  {
+    name: 'Photonic OS Sched Status (/photonic-sched-status)',
+    category: 'Phase 26',
+    method: 'GET',
+    path: '/photonic-sched-status?json=1',
+    headers: {},
+    desc: 'Inspects deterministic photonic kernel time-slots and picosecond jitter bounds.',
+  },
+  {
+    name: 'Tick Photonic Scheduler (/photonic-sched/tick)',
+    category: 'Phase 26',
+    method: 'GET',
+    path: '/photonic-sched/tick?slot_ns=250&workload=4096',
+    headers: {},
+    desc: 'Dispatches a 250ns photonic kernel slot for Workload #4096 with sub-100ps jitter.',
+  },
+  {
+    name: 'Verifiable AI Status (/verifiable-ai-status)',
+    category: 'Phase 26',
+    method: 'GET',
+    path: '/verifiable-ai-status?json=1',
+    headers: {},
+    desc: 'Inspects hardware-rooted SHA-256 verifiable AI inference receipt chain.',
+  },
+  {
+    name: 'Attest AI Inference (/verifiable-ai/attest)',
+    category: 'Phase 26',
+    method: 'GET',
+    path: '/verifiable-ai/attest?model=llama4-405b-fp8&hash=a1b2c3d4e5f6',
+    headers: {},
+    desc: 'Appends a chained SHA-256 inference receipt for llama4-405b-fp8.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1446,7 +1494,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 25)
+            SHE Production Engine Presets (Phases 1 - 26)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>
