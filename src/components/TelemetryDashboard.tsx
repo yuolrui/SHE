@@ -410,6 +410,179 @@ interface MpcTelemetrySnapshot {
   last_transcript_hex: string;
 }
 
+interface CxlRdmaBridgeEntry {
+  bridge_id: number;
+  src_pool: number;
+  remote_rack: number;
+  bytes_bridged: number;
+  rtt_ns: number;
+  coherent_rkey: string;
+}
+
+interface CxlRdmaSnapshot {
+  module: string;
+  version: string;
+  bridge_fabric: string;
+  link_gbps: number;
+  total_transfers: number;
+  total_bytes_bridged: number;
+  last_rkey: string;
+  bridges: CxlRdmaBridgeEntry[];
+}
+
+interface OrbitalQkdRelayEntry {
+  sat_id: string;
+  ground_station: string;
+  qber_bps: number;
+  key_sha256: string;
+}
+
+interface OrbitalQkdSnapshot {
+  module: string;
+  version: string;
+  protocol: string;
+  handoffs_completed: number;
+  handoffs_rejected: number;
+  photon_key_bits_pool: number;
+  last_sat: string;
+  last_ground: string;
+  last_qber_bps: number;
+  last_key_sha256: string;
+  relays: OrbitalQkdRelayEntry[];
+}
+
+interface PolicySynthEntry {
+  intent: string;
+  ebpf_insns: number;
+  proof_sha256: string;
+}
+
+interface PolicySynthSnapshot {
+  module: string;
+  version: string;
+  verifier_engine: string;
+  policies_synthesized: number;
+  policies_rejected: number;
+  avg_ebpf_insns: number;
+  last_intent: string;
+  last_proof_sha256: string;
+  policies: PolicySynthEntry[];
+}
+
+interface PhotonicRingEntry {
+  ring_id: number;
+  topology: string;
+  ranks: number;
+  wavelength_gbps: number;
+  bytes_reduced: number;
+  last_step_ns: number;
+}
+
+interface PhotonicAllReduceSnapshot {
+  module: string;
+  version: string;
+  fabric_name: string;
+  total_steps: number;
+  total_tensor_bytes: number;
+  last_ring_id: number;
+  last_step_ns: number;
+  rings: PhotonicRingEntry[];
+}
+
+interface TeeLedgerEntry {
+  seq: number;
+  actor: string;
+  event_digest: string;
+  merkle_root: string;
+}
+
+interface TeeLedgerSnapshot {
+  module: string;
+  version: string;
+  ledger_id: string;
+  entries_committed: number;
+  entries_rejected: number;
+  latest_merkle_root: string;
+  recent: TeeLedgerEntry[];
+}
+
+interface ChaosDrillEntry {
+  fault_type: string;
+  target_pct: number;
+  recovery_us: number;
+  verdict: string;
+}
+
+interface ChaosGovernorSnapshot {
+  module: string;
+  version: string;
+  governor_id: string;
+  blast_radius_cap_pct: number;
+  injections_run: number;
+  injections_blocked: number;
+  zero_loss_recoveries: number;
+  last_recovery_us: number;
+  last_fault: string;
+  drills: ChaosDrillEntry[];
+}
+
+interface PhotonicHvSliceEntry {
+  slice_idx: number;
+  tenant_id: number;
+  isolation_mode: string;
+  pages_allocated: number;
+  latency_ns: number;
+  vfabric_id: string;
+}
+
+interface PhotonicHvSnapshot {
+  module: string;
+  version: string;
+  hypervisor_id: string;
+  total_slices: number;
+  total_pages_sliced: number;
+  last_tenant_id: number;
+  last_vfabric_id: string;
+  slices: PhotonicHvSliceEntry[];
+}
+
+interface BftCheckpointEntry {
+  epoch_id: string;
+  quorum: number;
+  sig_hex: string;
+}
+
+interface ThresholdBftSnapshot {
+  module: string;
+  version: string;
+  suite_id: string;
+  checkpoints_sealed: number;
+  checkpoints_rejected: number;
+  last_quorum: number;
+  last_epoch_id: string;
+  last_sig_hex: string;
+  checkpoints: BftCheckpointEntry[];
+}
+
+interface CarbonRegionEntry {
+  region: string;
+  gco2_kwh: number;
+  mw_allocated: number;
+  sla_tier: string;
+}
+
+interface CarbonSlaSnapshot {
+  module: string;
+  version: string;
+  optimizer_id: string;
+  routing_decisions: number;
+  throttled_events: number;
+  avg_gco2_kwh: number;
+  last_region: string;
+  last_tier: string;
+  regions: CarbonRegionEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -480,6 +653,15 @@ export const TelemetryDashboard: React.FC = () => {
   const [cxlFabric, setCxlFabric] = useState<CxlFabricSnapshot | null>(null);
   const [orbitalMesh, setOrbitalMesh] = useState<OrbitalMeshSnapshot | null>(null);
   const [mpcTelemetry, setMpcTelemetry] = useState<MpcTelemetrySnapshot | null>(null);
+  const [cxlRdma, setCxlRdma] = useState<CxlRdmaSnapshot | null>(null);
+  const [orbitalQkd, setOrbitalQkd] = useState<OrbitalQkdSnapshot | null>(null);
+  const [policySynth, setPolicySynth] = useState<PolicySynthSnapshot | null>(null);
+  const [photonicAllReduce, setPhotonicAllReduce] = useState<PhotonicAllReduceSnapshot | null>(null);
+  const [teeLedger, setTeeLedger] = useState<TeeLedgerSnapshot | null>(null);
+  const [chaosGovernor, setChaosGovernor] = useState<ChaosGovernorSnapshot | null>(null);
+  const [photonicHv, setPhotonicHv] = useState<PhotonicHvSnapshot | null>(null);
+  const [thresholdBft, setThresholdBft] = useState<ThresholdBftSnapshot | null>(null);
+  const [carbonSla, setCarbonSla] = useState<CarbonSlaSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -490,7 +672,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -518,6 +700,15 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<CxlFabricSnapshot>('/cxl-status?json=1'),
         queryCEngine<OrbitalMeshSnapshot>('/orbital-status?json=1'),
         queryCEngine<MpcTelemetrySnapshot>('/mpc-status?json=1'),
+        queryCEngine<CxlRdmaSnapshot>('/cxl-rdma-status?json=1'),
+        queryCEngine<OrbitalQkdSnapshot>('/orbital-qkd-status?json=1'),
+        queryCEngine<PolicySynthSnapshot>('/policy-synth-status?json=1'),
+        queryCEngine<PhotonicAllReduceSnapshot>('/photonic-allreduce-status?json=1'),
+        queryCEngine<TeeLedgerSnapshot>('/tee-ledger-status?json=1'),
+        queryCEngine<ChaosGovernorSnapshot>('/chaos-governor-status?json=1'),
+        queryCEngine<PhotonicHvSnapshot>('/photonic-hv-status?json=1'),
+        queryCEngine<ThresholdBftSnapshot>('/threshold-bft-status?json=1'),
+        queryCEngine<CarbonSlaSnapshot>('/carbon-sla-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -563,6 +754,15 @@ export const TelemetryDashboard: React.FC = () => {
       if (cxlRes.data) setCxlFabric(cxlRes.data);
       if (orbRes.data) setOrbitalMesh(orbRes.data);
       if (mpcRes.data) setMpcTelemetry(mpcRes.data);
+      if (crRes.data) setCxlRdma(crRes.data);
+      if (oqRes.data) setOrbitalQkd(oqRes.data);
+      if (psRes.data) setPolicySynth(psRes.data);
+      if (paRes.data) setPhotonicAllReduce(paRes.data);
+      if (tlRes.data) setTeeLedger(tlRes.data);
+      if (cgRes.data) setChaosGovernor(cgRes.data);
+      if (hvRes.data) setPhotonicHv(hvRes.data);
+      if (bftRes.data) setThresholdBft(bftRes.data);
+      if (csRes.data) setCarbonSla(csRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -752,6 +952,66 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase22 = async () => {
+    setIsActionRunning(true);
+    setActionBanner(null);
+    try {
+      const [crRes, oqRes, psRes] = await Promise.all([
+        queryCEngine<{ rdma_rkey: string; remote_rack: number; rtt_ns: number }>('/cxl-rdma/bridge?pool=0&rack=2&bytes=4194304'),
+        queryCEngine<{ sat_id: string; ground_station: string; qber_bps: number }>('/orbital-qkd/handoff?sat=LEO-STAR-01&ground=GND-ZURICH-01'),
+        queryCEngine<{ intent: string; ebpf_insns: number; policies_synthesized: number }>('/policy-synth/compile?intent=isolate-tenant-kv-cache'),
+      ]);
+      if (crRes.data && oqRes.data && psRes.data) {
+        setActionBanner(
+          `CXL-RDMA Rack#${crRes.data.remote_rack} ${crRes.data.rdma_rkey} (${crRes.data.rtt_ns}ns) · QKD ${oqRes.data.sat_id}->${oqRes.data.ground_station} (QBER ${(oqRes.data.qber_bps / 100).toFixed(2)}%) · eBPF Policy '${psRes.data.intent}' (${psRes.data.ebpf_insns} insns)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
+  const handleRunPhase23 = async () => {
+    setIsActionRunning(true);
+    setActionBanner(null);
+    try {
+      const [paRes, tlRes, cgRes] = await Promise.all([
+        queryCEngine<{ ring_id: number; step_ns: number; total_steps: number }>('/photonic-allreduce/step?ring=0&bytes=16777216'),
+        queryCEngine<{ seq: number; actor: string; merkle_root: string }>('/tee-ledger/append?actor=she-sev-snp-eu01&digest=policy-epoch-23'),
+        queryCEngine<{ fault_type: string; recovery_us: number; verdict: string }>('/chaos-governor/inject?fault=packet-jitter&pct=15'),
+      ]);
+      if (paRes.data && tlRes.data && cgRes.data) {
+        setActionBanner(
+          `Photonic Ring#${paRes.data.ring_id} AllReduce (${paRes.data.step_ns}ns) · TEE Ledger #${tlRes.data.seq} (${tlRes.data.merkle_root.slice(0, 12)}…) · Chaos '${cgRes.data.fault_type}' ${cgRes.data.verdict} (${cgRes.data.recovery_us}us)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
+  const handleRunPhase24 = async () => {
+    setIsActionRunning(true);
+    setActionBanner(null);
+    try {
+      const [hvRes, bftRes, csRes] = await Promise.all([
+        queryCEngine<{ tenant_id: number; pages_sliced: number; vfabric_id: string }>('/photonic-hv/slice?tenant=1&pages=4096'),
+        queryCEngine<{ epoch_id: string; quorum: number; threshold_sig_hex: string }>('/threshold-bft/seal?epoch=epoch-24-leo&quorum=5'),
+        queryCEngine<{ region: string; gco2_kwh: number; sla_tier: string }>('/carbon-sla/route?region=nordic-hydro&mw=350'),
+      ]);
+      if (hvRes.data && bftRes.data && csRes.data) {
+        setActionBanner(
+          `Photonic HV Tenant#${hvRes.data.tenant_id} (${hvRes.data.vfabric_id}) · Threshold BFT ${bftRes.data.epoch_id} Q=${bftRes.data.quorum} (${bftRes.data.threshold_sig_hex.slice(0, 12)}…) · Carbon SLA ${csRes.data.region} ${csRes.data.sla_tier} (${csRes.data.gco2_kwh}gCO2/kWh)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -901,6 +1161,33 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Layers className="w-3.5 h-3.5" />
             <span>CXL · Orbital · MPC</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase22}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-orange-950 bg-orange-400 hover:bg-orange-300 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>CXL-RDMA · QKD · Synth</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase23}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-lime-950 bg-lime-400 hover:bg-lime-300 rounded-md transition-colors disabled:opacity-50"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>AllReduce · Ledger · Chaos</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase24}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-violet-950 bg-violet-400 hover:bg-violet-300 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Cpu className="w-3.5 h-3.5" />
+            <span>HV · BFT · Carbon</span>
           </button>
 
           <button
@@ -1889,6 +2176,292 @@ export const TelemetryDashboard: React.FC = () => {
                     <td className="px-4 py-2 text-right">
                       <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-950/70 text-emerald-400 border border-emerald-800/70">
                         {lk.wave_lock}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 22: Zero-Copy CXL-over-RDMA Tensor Bridge, Satellite QKD & Formal Policy Synthesis */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                CXL-over-RDMA 800G & Formal Policy Synth (mod_cxl_rdma + mod_policy_synth)
+              </h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {cxlRdma ? `${cxlRdma.bridge_fabric} · ${formatBytes(cxlRdma.total_bytes_bridged)} bridged` : 'Loading CXL-RDMA bridge...'}
+              </p>
+            </div>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-orange-950 text-orange-300 border border-orange-800">
+              {cxlRdma ? `${cxlRdma.total_transfers.toLocaleString()} Transfers` : '--'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs font-mono">
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">Rack#0 Coherent Bridge RTT</span>
+              <div className="text-base font-bold text-orange-300 tabular-nums">
+                {cxlRdma?.bridges?.[0] ? `${cxlRdma.bridges[0].rtt_ns} ns (${cxlRdma.link_gbps}G)` : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500">
+                {cxlRdma?.last_rkey || '--'}
+              </span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">eBPF Formal Policies Synthesized</span>
+              <div className="text-base font-bold text-emerald-400 tabular-nums">
+                {policySynth ? policySynth.policies_synthesized.toLocaleString() : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500">
+                {policySynth ? `Avg ${policySynth.avg_ebpf_insns} BPF insns · ${policySynth.policies_rejected} rejected` : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1.5 text-xs font-mono">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Active Rack Bridges</span>
+              <span className="text-orange-300 truncate">
+                {cxlRdma ? cxlRdma.bridges.map((b) => `P${b.src_pool}->R${b.remote_rack}(${b.rtt_ns}ns)`).join(' · ') : '--'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Z3 QED Proof ({policySynth?.last_intent || '--'})</span>
+              <span className="text-emerald-300 truncate" title={policySynth?.last_proof_sha256}>
+                {policySynth?.last_proof_sha256 || '--'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">Orbital-to-Terrestrial BB84 QKD Handoff (mod_orbital_qkd)</h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {orbitalQkd ? `${orbitalQkd.protocol} · ${(orbitalQkd.photon_key_bits_pool / 1048576).toFixed(2)} Mb entropy` : 'Loading Orbital QKD...'}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-orange-300 font-bold tabular-nums">
+              {orbitalQkd ? `${orbitalQkd.handoffs_completed.toLocaleString()} handoffs` : '--'}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse font-mono text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 text-[11px]">
+                  <th className="px-4 py-2 font-medium">Satellite</th>
+                  <th className="px-4 py-2 font-medium">Ground Station</th>
+                  <th className="px-4 py-2 font-medium">QBER</th>
+                  <th className="px-4 py-2 font-medium">BB84 Key SHA-256</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(orbitalQkd?.relays || []).map((rl) => (
+                  <tr key={rl.sat_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-orange-300 font-bold">{rl.sat_id}</td>
+                    <td className="px-4 py-2 text-slate-200">{rl.ground_station}</td>
+                    <td className="px-4 py-2 text-sky-300 tabular-nums">{(rl.qber_bps / 100).toFixed(2)}%</td>
+                    <td className="px-4 py-2 text-emerald-300 truncate max-w-[160px]" title={rl.key_sha256}>
+                      {rl.key_sha256}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 23: Photonic Tensor Collective AllReduce, Sovereign TEE Audit Ledger & Chaos Governor */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Photonic Ring-AllReduce & TEE Merkle Ledger (mod_photonic_allreduce + mod_tee_ledger)
+              </h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {photonicAllReduce ? `${photonicAllReduce.fabric_name} · ${formatBytes(photonicAllReduce.total_tensor_bytes)} reduced` : 'Loading Photonic AllReduce...'}
+              </p>
+            </div>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-lime-950 text-lime-300 border border-lime-800">
+              {photonicAllReduce ? `${photonicAllReduce.total_steps.toLocaleString()} Steps` : '--'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs font-mono">
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">All-Optical Collective Step</span>
+              <div className="text-base font-bold text-lime-300 tabular-nums">
+                {photonicAllReduce ? `${photonicAllReduce.last_step_ns} ns (Ring #${photonicAllReduce.last_ring_id})` : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500">
+                {photonicAllReduce?.rings?.[0] ? `${photonicAllReduce.rings[0].topology} · ${photonicAllReduce.rings[0].wavelength_gbps}G` : ''}
+              </span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">TEE Audit Ledger Commits</span>
+              <div className="text-base font-bold text-emerald-400 tabular-nums">
+                {teeLedger ? teeLedger.entries_committed.toLocaleString() : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500">
+                {teeLedger ? `${teeLedger.entries_rejected} rejected (tamper guard)` : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1.5 text-xs font-mono">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Active AllReduce Rings</span>
+              <span className="text-lime-300 truncate">
+                {photonicAllReduce ? photonicAllReduce.rings.map((r) => `R${r.ring_id}:${r.ranks}r(${r.last_step_ns}ns)`).join(' · ') : '--'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Latest TEE Merkle Root</span>
+              <span className="text-emerald-300 truncate" title={teeLedger?.latest_merkle_root}>
+                {teeLedger?.latest_merkle_root || '--'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">Autonomous Chaos & Drain Governor (mod_chaos_governor)</h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {chaosGovernor ? `${chaosGovernor.governor_id} · Blast Cap <= ${chaosGovernor.blast_radius_cap_pct}%` : 'Loading Chaos Governor...'}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-lime-300 font-bold tabular-nums">
+              {chaosGovernor ? `${chaosGovernor.zero_loss_recoveries.toLocaleString()} zero-loss` : '--'}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse font-mono text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 text-[11px]">
+                  <th className="px-4 py-2 font-medium">Fault Vector</th>
+                  <th className="px-4 py-2 font-medium">Impact</th>
+                  <th className="px-4 py-2 font-medium">Drain Time</th>
+                  <th className="px-4 py-2 font-medium text-right">Verdict</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(chaosGovernor?.drills || []).map((dr) => (
+                  <tr key={dr.fault_type} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-lime-300 font-bold">{dr.fault_type}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">{dr.target_pct}%</td>
+                    <td className="px-4 py-2 text-sky-300 tabular-nums">{dr.recovery_us} us</td>
+                    <td className="px-4 py-2 text-right">
+                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-950/70 text-emerald-400 border border-emerald-800/70">
+                        {dr.verdict}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 24: Photonic Hypervisor, Threshold ML-DSA-87 + BFT Consensus & Carbon SLA Optimizer */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Photonic Hypervisor & Threshold BFT (mod_photonic_hv + mod_threshold_bft)
+              </h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {photonicHv ? `${photonicHv.hypervisor_id} · ${photonicHv.total_pages_sliced.toLocaleString()} pages sliced` : 'Loading Photonic HV...'}
+              </p>
+            </div>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-violet-950 text-violet-300 border border-violet-800">
+              {photonicHv ? `${photonicHv.total_slices.toLocaleString()} Slices` : '--'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs font-mono">
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">Latest VFabric Slice</span>
+              <div className="text-sm font-bold text-violet-300 truncate" title={photonicHv?.last_vfabric_id}>
+                {photonicHv?.last_vfabric_id || '--'}
+              </div>
+              <span className="text-[10px] text-slate-500">
+                {photonicHv ? `Tenant #${photonicHv.last_tenant_id} · ${photonicHv.slices?.[0]?.latency_ns ?? 112}ns` : ''}
+              </span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">ML-DSA-87 + BFT Checkpoints</span>
+              <div className="text-base font-bold text-emerald-400 tabular-nums">
+                {thresholdBft ? thresholdBft.checkpoints_sealed.toLocaleString() : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500">
+                {thresholdBft ? `Quorum ${thresholdBft.last_quorum} POPs · ${thresholdBft.checkpoints_rejected} rejected` : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1.5 text-xs font-mono">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Active HV Isolation Modes</span>
+              <span className="text-violet-300 truncate">
+                {photonicHv ? photonicHv.slices.map((s) => `T${s.tenant_id}:${s.isolation_mode}`).join(' · ') : '--'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Threshold BFT Sig ({thresholdBft?.last_epoch_id || '--'})</span>
+              <span className="text-emerald-300 truncate" title={thresholdBft?.last_sig_hex}>
+                {thresholdBft?.last_sig_hex || '--'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">Carbon-Footprint SLA Eco Router (mod_carbon_sla)</h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {carbonSla ? `${carbonSla.optimizer_id} · Avg ${carbonSla.avg_gco2_kwh} gCO2/kWh` : 'Loading Carbon SLA...'}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-violet-300 font-bold tabular-nums">
+              {carbonSla ? `${carbonSla.routing_decisions.toLocaleString()} routed` : '--'}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse font-mono text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 text-[11px]">
+                  <th className="px-4 py-2 font-medium">Region Grid</th>
+                  <th className="px-4 py-2 font-medium">Intensity</th>
+                  <th className="px-4 py-2 font-medium">Budget</th>
+                  <th className="px-4 py-2 font-medium text-right">SLA Tier</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(carbonSla?.regions || []).map((rg) => (
+                  <tr key={rg.region} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-violet-300 font-bold">{rg.region}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">{rg.gco2_kwh} gCO2</td>
+                    <td className="px-4 py-2 text-sky-300 tabular-nums">{rg.mw_allocated} MW</td>
+                    <td className="px-4 py-2 text-right">
+                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-950/70 text-emerald-400 border border-emerald-800/70">
+                        {rg.sla_tier}
                       </span>
                     </td>
                   </tr>

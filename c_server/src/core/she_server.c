@@ -62,6 +62,15 @@
 #include "modules/mod_cxl_fabric.h"
 #include "modules/mod_orbital_mesh.h"
 #include "modules/mod_mpc_telemetry.h"
+#include "modules/mod_cxl_rdma.h"
+#include "modules/mod_orbital_qkd.h"
+#include "modules/mod_policy_synth.h"
+#include "modules/mod_photonic_allreduce.h"
+#include "modules/mod_tee_ledger.h"
+#include "modules/mod_chaos_governor.h"
+#include "modules/mod_photonic_hv.h"
+#include "modules/mod_threshold_bft.h"
+#include "modules/mod_carbon_sla.h"
 #include "core/she_config.h"
 #include "security/she_security.h"
 #include <stdlib.h>
@@ -219,6 +228,15 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     she_plugins_register(srv, mod_cxl_fabric_plugin_init());
     she_plugins_register(srv, mod_orbital_mesh_plugin_init());
     she_plugins_register(srv, mod_mpc_telemetry_plugin_init());
+    she_plugins_register(srv, mod_cxl_rdma_plugin_init());
+    she_plugins_register(srv, mod_orbital_qkd_plugin_init());
+    she_plugins_register(srv, mod_policy_synth_plugin_init());
+    she_plugins_register(srv, mod_photonic_allreduce_plugin_init());
+    she_plugins_register(srv, mod_tee_ledger_plugin_init());
+    she_plugins_register(srv, mod_chaos_governor_plugin_init());
+    she_plugins_register(srv, mod_photonic_hv_plugin_init());
+    she_plugins_register(srv, mod_threshold_bft_plugin_init());
+    she_plugins_register(srv, mod_carbon_sla_plugin_init());
     she_plugins_register(srv, mod_proxy_plugin_init());
     she_plugins_register(srv, mod_deflate_plugin_init());
     she_plugins_register(srv, mod_status_plugin_init());

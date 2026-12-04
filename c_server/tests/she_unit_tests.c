@@ -37,6 +37,15 @@
 #include "modules/mod_cxl_fabric.h"
 #include "modules/mod_orbital_mesh.h"
 #include "modules/mod_mpc_telemetry.h"
+#include "modules/mod_cxl_rdma.h"
+#include "modules/mod_orbital_qkd.h"
+#include "modules/mod_policy_synth.h"
+#include "modules/mod_photonic_allreduce.h"
+#include "modules/mod_tee_ledger.h"
+#include "modules/mod_chaos_governor.h"
+#include "modules/mod_photonic_hv.h"
+#include "modules/mod_threshold_bft.h"
+#include "modules/mod_carbon_sla.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -266,6 +275,47 @@ static void test_config_loader_and_plugins(void) {
     uint64_t mpc_sum = 0ULL;
     SHE_TEST_ASSERT(she_mpc_aggregate_telemetry("eu-sovereign-ai", 12500ULL, mpc_hex, sizeof(mpc_hex), &mpc_sum) == 0 && strlen(mpc_hex) == 64 && mpc_sum > 4820000ULL, "Confidential MPC aggregates 3-party SPDZ cohort sum with SHA-256 transcript");
     SHE_TEST_ASSERT(she_mpc_aggregate_telemetry("invalid-cohort", 0ULL, mpc_hex, sizeof(mpc_hex), &mpc_sum) != 0, "chaos: Confidential MPC rejects invalid cohort / zero metric");
+
+    uint64_t cr_rkey = 0ULL;
+    uint32_t cr_rtt = 0U;
+    SHE_TEST_ASSERT(she_cxl_rdma_bridge_page(0U, 2U, 4194304ULL, &cr_rkey, &cr_rtt) == 0 && (cr_rkey >> 56) == 0x88ULL && cr_rtt > 0U, "CXL-over-RDMA bridges pool 0 to rack 2 with 0x88 RDMA rkey");
+    SHE_TEST_ASSERT(she_cxl_rdma_bridge_page(9U, 99U, 0ULL, &cr_rkey, &cr_rtt) != 0, "chaos: CXL-over-RDMA rejects invalid pool/rack/zero bytes");
+
+    uint32_t oq_qber = 0U;
+    char oq_key[65] = {0};
+    SHE_TEST_ASSERT(she_orbital_qkd_handoff("LEO-STAR-01", "GND-ZURICH-01", &oq_qber, oq_key, sizeof(oq_key)) == 0 && oq_qber < 1100U && strlen(oq_key) == 64, "Orbital QKD handoff derives 64-hex BB84 key with QBER < 11%");
+    SHE_TEST_ASSERT(she_orbital_qkd_handoff("ROGUE-SAT", "BAD-GND", &oq_qber, oq_key, sizeof(oq_key)) != 0, "chaos: Orbital QKD rejects untrusted satellite or ground station");
+
+    uint32_t ps_insns = 0U;
+    char ps_proof[65] = {0};
+    SHE_TEST_ASSERT(she_policy_synth_compile("isolate-tenant-kv-cache", &ps_insns, ps_proof, sizeof(ps_proof)) == 0 && ps_insns >= 64U && strlen(ps_proof) == 64, "Formal Policy Synth compiles intent into verified eBPF instructions + SHA-256");
+    SHE_TEST_ASSERT(she_policy_synth_compile("unsafe_permit_any_root", &ps_insns, ps_proof, sizeof(ps_proof)) != 0, "chaos: Formal Policy Synth rejects unsafe/permit_any intent");
+
+    uint32_t ph_step_ns = 0U;
+    SHE_TEST_ASSERT(she_photonic_allreduce_step(0U, 16777216ULL, &ph_step_ns) == 0 && ph_step_ns > 0U && ph_step_ns < 500U, "Photonic AllReduce executes 16MB Ring-0 step in sub-500ns");
+    SHE_TEST_ASSERT(she_photonic_allreduce_step(99U, 0ULL, &ph_step_ns) != 0, "chaos: Photonic AllReduce rejects invalid ring_id / zero bytes");
+
+    char ledger_root[65] = {0};
+    SHE_TEST_ASSERT(she_tee_ledger_append("she-sev-snp-eu01", "policy-epoch-23", ledger_root, sizeof(ledger_root)) == 0 && strlen(ledger_root) == 64, "TEE Merkle Ledger commits chained 64-hex SHA-256 root");
+    SHE_TEST_ASSERT(she_tee_ledger_append("tamper-rogue-node", "unsigned", ledger_root, sizeof(ledger_root)) != 0, "chaos: TEE Merkle Ledger rejects tampered actor or unsigned digest");
+
+    uint32_t chaos_rec_us = 0U;
+    char chaos_verdict[32] = {0};
+    SHE_TEST_ASSERT(she_chaos_inject_fault("packet-jitter", 15U, &chaos_rec_us, chaos_verdict, sizeof(chaos_verdict)) == 0 && strcmp(chaos_verdict, "ZERO_LOSS_DRAINED") == 0, "Chaos Governor completes packet-jitter drill with ZERO_LOSS_DRAINED");
+    SHE_TEST_ASSERT(she_chaos_inject_fault("packet-jitter", 95U, &chaos_rec_us, chaos_verdict, sizeof(chaos_verdict)) != 0, "chaos: Chaos Governor blocks injection exceeding 50% blast radius cap");
+
+    uint64_t hv_vfid = 0ULL;
+    SHE_TEST_ASSERT(she_photonic_hv_slice(1U, 4096ULL, &hv_vfid) == 0 && (hv_vfid >> 56) == 0xF4ULL, "Photonic HV slices 4096 pages for tenant 1 with 0xF4 vfabric_id");
+    SHE_TEST_ASSERT(she_photonic_hv_slice(0U, 0ULL, &hv_vfid) != 0, "chaos: Photonic HV rejects tenant_id=0 / zero pages");
+
+    char bft_sig[65] = {0};
+    SHE_TEST_ASSERT(she_threshold_bft_seal("epoch-24-leo", 5U, bft_sig, sizeof(bft_sig)) == 0 && strlen(bft_sig) == 64, "Threshold BFT seals epoch-24-leo checkpoint with quorum 5");
+    SHE_TEST_ASSERT(she_threshold_bft_seal("split-brain-rogue", 1U, bft_sig, sizeof(bft_sig)) != 0, "chaos: Threshold BFT rejects split/rogue epoch or quorum < 3");
+
+    uint32_t cs_gco2 = 0U;
+    char cs_tier[28] = {0};
+    SHE_TEST_ASSERT(she_carbon_sla_route("nordic-hydro", 350U, &cs_gco2, cs_tier, sizeof(cs_tier)) == 0 && strcmp(cs_tier, "ZERO_CARBON_EXPRESS") == 0, "Carbon SLA routes nordic-hydro 350MW with ZERO_CARBON_EXPRESS");
+    SHE_TEST_ASSERT(she_carbon_sla_route("coal-unknown", 9999U, &cs_gco2, cs_tier, sizeof(cs_tier)) != 0, "chaos: Carbon SLA rejects unknown region or excessive MW budget");
 }
 
 int main(void) {
