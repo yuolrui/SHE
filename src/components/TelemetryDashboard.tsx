@@ -699,6 +699,63 @@ interface VerifiableAiSnapshot {
   receipts: VerifiableAiReceiptEntry[];
 }
 
+interface OrbitalClusterNodeEntry {
+  cluster_id: string;
+  step_id: number;
+  solar_kw: number;
+  goodput_gbps: number;
+  state: string;
+}
+
+interface OrbitalClusterSnapshot {
+  module: string;
+  version: string;
+  controller_id: string;
+  syncs_completed: number;
+  syncs_rejected: number;
+  last_step_id: number;
+  last_goodput_gbps: number;
+  last_cluster_id: string;
+  clusters: OrbitalClusterNodeEntry[];
+}
+
+interface MicrocodeStageEntry {
+  stage_name: string;
+  target_ps: number;
+  gates_synthesized: number;
+  bitstream_hex: string;
+}
+
+interface MicrocodeEvolveSnapshot {
+  module: string;
+  version: string;
+  synth_id: string;
+  generations_verified: number;
+  unsafe_rejected: number;
+  last_target_ps: number;
+  last_stage_name: string;
+  last_bitstream_hex: string;
+  stages: MicrocodeStageEntry[];
+}
+
+interface BioQuorumOpEntry {
+  op_id: string;
+  signers: number;
+  seal_hex: string;
+}
+
+interface BioQuorumSnapshot {
+  module: string;
+  version: string;
+  governor_id: string;
+  ops_authorized: number;
+  ops_denied: number;
+  last_signers: number;
+  last_op_id: string;
+  last_seal_hex: string;
+  ops: BioQuorumOpEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -784,6 +841,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [qRepeater, setQRepeater] = useState<QRepeaterSnapshot | null>(null);
   const [photonicSched, setPhotonicSched] = useState<PhotonicSchedSnapshot | null>(null);
   const [verifiableAi, setVerifiableAi] = useState<VerifiableAiSnapshot | null>(null);
+  const [orbitalCluster, setOrbitalCluster] = useState<OrbitalClusterSnapshot | null>(null);
+  const [microcodeEvolve, setMicrocodeEvolve] = useState<MicrocodeEvolveSnapshot | null>(null);
+  const [bioQuorum, setBioQuorum] = useState<BioQuorumSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -794,7 +854,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -837,6 +897,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<QRepeaterSnapshot>('/qrepeater-status?json=1'),
         queryCEngine<PhotonicSchedSnapshot>('/photonic-sched-status?json=1'),
         queryCEngine<VerifiableAiSnapshot>('/verifiable-ai-status?json=1'),
+        queryCEngine<OrbitalClusterSnapshot>('/orbital-cluster-status?json=1'),
+        queryCEngine<MicrocodeEvolveSnapshot>('/microcode-evolve-status?json=1'),
+        queryCEngine<BioQuorumSnapshot>('/bio-quorum-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -897,6 +960,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (qrRes.data) setQRepeater(qrRes.data);
       if (pschRes.data) setPhotonicSched(pschRes.data);
       if (vaiRes.data) setVerifiableAi(vaiRes.data);
+      if (ocRes.data) setOrbitalCluster(ocRes.data);
+      if (mceRes.data) setMicrocodeEvolve(mceRes.data);
+      if (bqRes.data) setBioQuorum(bqRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1186,6 +1252,26 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase27 = async () => {
+    setIsActionRunning(true);
+    setActionBanner(null);
+    try {
+      const [ocRes, mceRes, bqRes] = await Promise.all([
+        queryCEngine<{ cluster_id: string; step_id: number; goodput_gbps: number }>('/orbital-cluster/sync?cluster=sun-sync-ai-01&step=8192'),
+        queryCEngine<{ stage_name: string; target_ps: number; bitstream_hex: string }>('/microcode-evolve/synth?stage=xdp-pqc-parser&target_ps=420'),
+        queryCEngine<{ op_id: string; signers: number; quorum_seal_hex: string }>('/bio-quorum/authorize?op=kernel-microcode-commit&signers=5'),
+      ]);
+      if (ocRes.data && mceRes.data && bqRes.data) {
+        setActionBanner(
+          `Orbital AI ${ocRes.data.cluster_id} step #${ocRes.data.step_id} (${ocRes.data.goodput_gbps} Gbps) · Silicon ${mceRes.data.stage_name} ${mceRes.data.target_ps}ps (${mceRes.data.bitstream_hex.slice(0, 12)}…) · Bio Quorum ${bqRes.data.op_id} S=${bqRes.data.signers} (${bqRes.data.quorum_seal_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -1380,6 +1466,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Activity className="w-3.5 h-3.5" />
             <span>QRepeater · Sched · AI Receipt</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase27}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-950 bg-emerald-300 hover:bg-emerald-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Cpu className="w-3.5 h-3.5" />
+            <span>Orbital AI · Silicon · Bio Quorum</span>
           </button>
 
           <button
@@ -2845,6 +2940,98 @@ export const TelemetryDashboard: React.FC = () => {
                     <td className="px-4 py-2 text-sky-300">{rc.prompt_hash}</td>
                     <td className="px-4 py-2 text-right text-emerald-300 truncate max-w-[140px]" title={rc.receipt_hex}>
                       {rc.receipt_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 27: Autonomous Orbital Optical AI Cluster, Self-Evolving Silicon Kernel & PQC Bio Quorum */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Orbital AI Cluster &amp; Self-Evolving Silicon (mod_orbital_cluster + mod_microcode_evolve)
+              </h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {orbitalCluster ? `${orbitalCluster.controller_id} · ${orbitalCluster.syncs_completed.toLocaleString()} syncs` : 'Loading Orbital Cluster...'}
+              </p>
+            </div>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-800">
+              {microcodeEvolve ? `${microcodeEvolve.generations_verified.toLocaleString()} Gens` : '--'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs font-mono">
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">Sun-Sync Laser Goodput</span>
+              <div className="text-sm font-bold text-emerald-300 tabular-nums">
+                {orbitalCluster ? `${orbitalCluster.last_goodput_gbps.toLocaleString()} Gbps` : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500 truncate block">
+                {orbitalCluster ? `${orbitalCluster.last_cluster_id} · step #${orbitalCluster.last_step_id}` : ''}
+              </span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">Silicon Microcode Timing</span>
+              <div className="text-base font-bold text-sky-400 tabular-nums">
+                {microcodeEvolve ? `${microcodeEvolve.last_target_ps} ps` : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500 truncate block">
+                {microcodeEvolve ? `${microcodeEvolve.last_stage_name} · ${microcodeEvolve.unsafe_rejected} rejected` : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1.5 text-xs font-mono">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Active Solar AI Clusters</span>
+              <span className="text-emerald-300 truncate">
+                {orbitalCluster ? orbitalCluster.clusters.map((c) => `${c.cluster_id}(${c.solar_kw}kW/${c.goodput_gbps}G)`).join(' · ') : '--'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Latest Bitstream SHA-256</span>
+              <span className="text-sky-300 truncate" title={microcodeEvolve?.last_bitstream_hex}>
+                {microcodeEvolve?.last_bitstream_hex || '--'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">PQC Biometric Hardware Root Quorum (mod_bio_quorum)</h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {bioQuorum ? `${bioQuorum.governor_id} · ${bioQuorum.ops_denied} denied` : 'Loading Bio Quorum...'}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-emerald-300 font-bold tabular-nums">
+              {bioQuorum ? `${bioQuorum.ops_authorized.toLocaleString()} authorized` : '--'}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse font-mono text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 text-[11px]">
+                  <th className="px-4 py-2 font-medium">Operation ID</th>
+                  <th className="px-4 py-2 font-medium">Quorum Signers</th>
+                  <th className="px-4 py-2 font-medium text-right">PQC Seal SHA-256</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(bioQuorum?.ops || []).map((op) => (
+                  <tr key={op.op_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{op.op_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">{op.signers} / 11 hardware roots</td>
+                    <td className="px-4 py-2 text-right text-sky-300 truncate max-w-[160px]" title={op.seal_hex}>
+                      {op.seal_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

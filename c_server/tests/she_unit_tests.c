@@ -52,6 +52,9 @@
 #include "modules/mod_qrepeater.h"
 #include "modules/mod_photonic_sched.h"
 #include "modules/mod_verifiable_ai.h"
+#include "modules/mod_orbital_cluster.h"
+#include "modules/mod_microcode_evolve.h"
+#include "modules/mod_bio_quorum.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -346,6 +349,18 @@ static void test_config_loader_and_plugins(void) {
     char vai_receipt[65] = {0};
     SHE_TEST_ASSERT(she_verifiable_ai_attest("llama4-405b-fp8", "a1b2c3d4e5f6", vai_receipt, sizeof(vai_receipt)) == 0 && strlen(vai_receipt) == 64, "Verifiable AI emits chained 64-hex SHA-256 inference receipt");
     SHE_TEST_ASSERT(she_verifiable_ai_attest("tamper-rogue-model", "unsigned", vai_receipt, sizeof(vai_receipt)) != 0, "chaos: Verifiable AI rejects tampered model or unsigned hash");
+
+    uint32_t oc_gbps = 0U;
+    SHE_TEST_ASSERT(she_orbital_cluster_sync("sun-sync-ai-01", 8192ULL, &oc_gbps) == 0 && oc_gbps >= 8460U, "Orbital Cluster syncs sun-sync-ai-01 step 8192 with >= 8460 Gbps");
+    SHE_TEST_ASSERT(she_orbital_cluster_sync("rogue-cluster", 0ULL, &oc_gbps) != 0, "chaos: Orbital Cluster rejects rogue cluster or step=0");
+
+    char mce_hex[65] = {0};
+    SHE_TEST_ASSERT(she_microcode_evolve("xdp-pqc-parser", 420U, mce_hex, sizeof(mce_hex)) == 0 && strlen(mce_hex) == 64, "Microcode Evolve synthesizes verified 64-hex bitstream for xdp-pqc-parser");
+    SHE_TEST_ASSERT(she_microcode_evolve("unsafe-bypass", 5U, mce_hex, sizeof(mce_hex)) != 0, "chaos: Microcode Evolve rejects unsafe stage or out-of-range timing");
+
+    char bq_hex[65] = {0};
+    SHE_TEST_ASSERT(she_bio_quorum_authorize("kernel-microcode-commit", 5U, bq_hex, sizeof(bq_hex)) == 0 && strlen(bq_hex) == 64, "Bio Quorum authorizes kernel-microcode-commit with 5 signers and 64-hex PQC seal");
+    SHE_TEST_ASSERT(she_bio_quorum_authorize("spoof-op", 1U, bq_hex, sizeof(bq_hex)) != 0, "chaos: Bio Quorum rejects spoofed op or quorum < 3");
 }
 
 int main(void) {

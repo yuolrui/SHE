@@ -74,11 +74,11 @@ export const PluginsView: React.FC = () => {
       {/* Intro Header */}
       <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-6">
         <div className="flex items-center gap-2 text-xs text-slate-400 font-mono mb-2">
-          <span className="text-emerald-400 font-bold">SHE: Phase 26 Active</span>
+          <span className="text-emerald-400 font-bold">SHE: Phase 27 Active</span>
           <span aria-hidden="true">·</span>
           <span>Lighttpd-style she_plugin_t Subsystem</span>
           <span aria-hidden="true">·</span>
-          <span>77 Active Modular Plugins</span>
+          <span>80 Active Modular Plugins</span>
         </div>
         <h2 className="text-xl font-bold text-white tracking-tight">
           SHE Modular Pipeline & Configuration Workbench
@@ -86,7 +86,9 @@ export const PluginsView: React.FC = () => {
         <p className="text-xs text-slate-300 leading-relaxed max-w-3xl mt-1">
           SHE&apos;s modular architecture decouples high-level HTTP features into isolated plugins that hook into URI cleaning,
           subrequest evaluation, and response finalization. Built-in modules include <code className="text-emerald-300">she_security</code>,{' '}
-          <code className="text-emerald-300">mod_qrepeater</code>, <code className="text-emerald-300">mod_photonic_sched</code>,{' '}
+          <code className="text-emerald-300">mod_orbital_cluster</code>, <code className="text-emerald-300">mod_microcode_evolve</code>,{' '}
+          <code className="text-emerald-300">mod_bio_quorum</code>, <code className="text-emerald-300">mod_qrepeater</code>,{' '}
+          <code className="text-emerald-300">mod_photonic_sched</code>,{' '}
           <code className="text-emerald-300">mod_verifiable_ai</code>, <code className="text-emerald-300">mod_zk_optical</code>,{' '}
           <code className="text-emerald-300">mod_sovereign_migrate</code>,{' '}
           <code className="text-emerald-300">mod_thermal_guard</code>, <code className="text-emerald-300">mod_photonic_hv</code>,{' '}

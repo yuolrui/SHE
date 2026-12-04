@@ -1204,6 +1204,54 @@ const PRESETS = [
     desc: 'Appends a chained SHA-256 inference receipt for llama4-405b-fp8.',
   },
   {
+    name: 'Orbital AI Cluster (/orbital-cluster-status)',
+    category: 'Phase 27',
+    method: 'GET',
+    path: '/orbital-cluster-status?json=1',
+    headers: {},
+    desc: 'Inspects solar-powered orbital LLM training cluster checkpoints & optical laser goodput.',
+  },
+  {
+    name: 'Sync Orbital Cluster (/orbital-cluster/sync)',
+    category: 'Phase 27',
+    method: 'GET',
+    path: '/orbital-cluster/sync?cluster=sun-sync-ai-01&step=8192',
+    headers: {},
+    desc: 'Synchronizes orbital training checkpoint step 8192 across sun-sync optical cluster.',
+  },
+  {
+    name: 'Microcode Evolve (/microcode-evolve-status)',
+    category: 'Phase 27',
+    method: 'GET',
+    path: '/microcode-evolve-status?json=1',
+    headers: {},
+    desc: 'Inspects formal-verified FPGA/eBPF dataplane microcode synthesis generations.',
+  },
+  {
+    name: 'Synth Microcode (/microcode-evolve/synth)',
+    category: 'Phase 27',
+    method: 'GET',
+    path: '/microcode-evolve/synth?stage=xdp-pqc-parser&target_ps=420',
+    headers: {},
+    desc: 'Synthesizes a 420ps timing-verified SHA-256 bitstream for xdp-pqc-parser.',
+  },
+  {
+    name: 'PQC Bio Quorum (/bio-quorum-status)',
+    category: 'Phase 27',
+    method: 'GET',
+    path: '/bio-quorum-status?json=1',
+    headers: {},
+    desc: 'Inspects multi-party post-quantum biometric hardware root governance seals.',
+  },
+  {
+    name: 'Authorize Bio Quorum (/bio-quorum/authorize)',
+    category: 'Phase 27',
+    method: 'GET',
+    path: '/bio-quorum/authorize?op=kernel-microcode-commit&signers=5',
+    headers: {},
+    desc: 'Seals kernel-microcode-commit with 5-party PQC biometric hardware quorum.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1494,7 +1542,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 26)
+            SHE Production Engine Presets (Phases 1 - 27)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>
