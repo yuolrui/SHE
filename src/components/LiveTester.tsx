@@ -1108,6 +1108,54 @@ const PRESETS = [
     desc: 'Routes 350 MW compute demand to nordic-hydro under ZERO_CARBON_EXPRESS SLA.',
   },
   {
+    name: 'ZK Optical Switch Status (/zk-optical-status)',
+    category: 'Phase 25',
+    method: 'GET',
+    path: '/zk-optical-status?json=1',
+    headers: {},
+    desc: 'Inspects 1550nm DWDM optical switch lanes, picosecond switching & ZK policy proofs.',
+  },
+  {
+    name: 'Route ZK Optical Frame (/zk-optical/route)',
+    category: 'Phase 25',
+    method: 'GET',
+    path: '/zk-optical/route?lambda=1&policy=sovereign-eu',
+    headers: {},
+    desc: 'Generates a line-rate SHA-256 zero-knowledge routing proof on Lambda #1.',
+  },
+  {
+    name: 'Sovereign Mesh Status (/sovereign-migrate-status)',
+    category: 'Phase 25',
+    method: 'GET',
+    path: '/sovereign-migrate-status?json=1',
+    headers: {},
+    desc: 'Inspects cross-jurisdiction sovereign enclave migration corridors & handoff latencies.',
+  },
+  {
+    name: 'Migrate Sovereign Enclave (/sovereign-migrate/move)',
+    category: 'Phase 25',
+    method: 'GET',
+    path: '/sovereign-migrate/move?src=eu-frankfurt-snp&dst=ch-zurich-tdx',
+    headers: {},
+    desc: 'Executes an attested sub-ms SEV-SNP to TDX workload handoff across sovereign enclaves.',
+  },
+  {
+    name: 'Thermal Guard Status (/thermal-guard-status)',
+    category: 'Phase 25',
+    method: 'GET',
+    path: '/thermal-guard-status?json=1',
+    headers: {},
+    desc: 'Inspects rack-level mC temperature, wattage telemetry & closed-loop thermal halts.',
+  },
+  {
+    name: 'Evaluate Thermal Guard (/thermal-guard/check)',
+    category: 'Phase 25',
+    method: 'GET',
+    path: '/thermal-guard/check?rack=1&temp_c=64&watts=8200',
+    headers: {},
+    desc: 'Validates Rack #1 64C / 8.2kW operating envelope under NOMINAL_COOLING.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1398,7 +1446,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 24)
+            SHE Production Engine Presets (Phases 1 - 25)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>

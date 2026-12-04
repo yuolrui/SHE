@@ -583,6 +583,64 @@ interface CarbonSlaSnapshot {
   regions: CarbonRegionEntry[];
 }
 
+interface ZkOpticalLaneEntry {
+  lambda_id: number;
+  band_nm: string;
+  policy_tag: string;
+  switch_ps: number;
+  proof_hex: string;
+}
+
+interface ZkOpticalSnapshot {
+  module: string;
+  version: string;
+  switch_id: string;
+  frames_proven: number;
+  proofs_rejected: number;
+  last_lambda_id: number;
+  last_policy_tag: string;
+  last_proof_hex: string;
+  lanes: ZkOpticalLaneEntry[];
+}
+
+interface SovereignCorridorEntry {
+  src_enclave: string;
+  dst_enclave: string;
+  migration_us: number;
+  attestation_mode: string;
+}
+
+interface SovereignMigrateSnapshot {
+  module: string;
+  version: string;
+  mesh_id: string;
+  total_migrations: number;
+  rejected_migrations: number;
+  last_migration_us: number;
+  last_src: string;
+  last_dst: string;
+  corridors: SovereignCorridorEntry[];
+}
+
+interface ThermalRackEntry {
+  rack_id: number;
+  temp_mc: number;
+  watts: number;
+  action: string;
+}
+
+interface ThermalGuardSnapshot {
+  module: string;
+  version: string;
+  guard_id: string;
+  telemetry_checks: number;
+  throttle_triggers: number;
+  fault_halts: number;
+  last_rack_id: number;
+  last_action: string;
+  racks: ThermalRackEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -662,6 +720,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [photonicHv, setPhotonicHv] = useState<PhotonicHvSnapshot | null>(null);
   const [thresholdBft, setThresholdBft] = useState<ThresholdBftSnapshot | null>(null);
   const [carbonSla, setCarbonSla] = useState<CarbonSlaSnapshot | null>(null);
+  const [zkOptical, setZkOptical] = useState<ZkOpticalSnapshot | null>(null);
+  const [sovereignMigrate, setSovereignMigrate] = useState<SovereignMigrateSnapshot | null>(null);
+  const [thermalGuard, setThermalGuard] = useState<ThermalGuardSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -672,7 +733,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -709,6 +770,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<PhotonicHvSnapshot>('/photonic-hv-status?json=1'),
         queryCEngine<ThresholdBftSnapshot>('/threshold-bft-status?json=1'),
         queryCEngine<CarbonSlaSnapshot>('/carbon-sla-status?json=1'),
+        queryCEngine<ZkOpticalSnapshot>('/zk-optical-status?json=1'),
+        queryCEngine<SovereignMigrateSnapshot>('/sovereign-migrate-status?json=1'),
+        queryCEngine<ThermalGuardSnapshot>('/thermal-guard-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -763,6 +827,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (hvRes.data) setPhotonicHv(hvRes.data);
       if (bftRes.data) setThresholdBft(bftRes.data);
       if (csRes.data) setCarbonSla(csRes.data);
+      if (zkoRes.data) setZkOptical(zkoRes.data);
+      if (smRes.data) setSovereignMigrate(smRes.data);
+      if (tgRes.data) setThermalGuard(tgRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1012,6 +1079,26 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase25 = async () => {
+    setIsActionRunning(true);
+    setActionBanner(null);
+    try {
+      const [zkoRes, smRes, tgRes] = await Promise.all([
+        queryCEngine<{ lambda_id: number; policy_tag: string; zk_proof_hex: string }>('/zk-optical/route?lambda=1&policy=sovereign-eu'),
+        queryCEngine<{ src_enclave: string; dst_enclave: string; migration_us: number }>('/sovereign-migrate/move?src=eu-frankfurt-snp&dst=ch-zurich-tdx'),
+        queryCEngine<{ rack_id: number; temp_mc: number; action: string }>('/thermal-guard/check?rack=1&temp_c=64&watts=8200'),
+      ]);
+      if (zkoRes.data && smRes.data && tgRes.data) {
+        setActionBanner(
+          `ZK Optical λ#${zkoRes.data.lambda_id} '${zkoRes.data.policy_tag}' (${zkoRes.data.zk_proof_hex.slice(0, 12)}…) · Sovereign Migrate ${smRes.data.src_enclave}->${smRes.data.dst_enclave} (${smRes.data.migration_us}us) · Thermal Rack#${tgRes.data.rack_id} ${(tgRes.data.temp_mc / 1000).toFixed(1)}C ${tgRes.data.action}`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -1188,6 +1275,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Cpu className="w-3.5 h-3.5" />
             <span>HV · BFT · Carbon</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase25}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-950 bg-sky-300 hover:bg-sky-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>ZK Optical · Migrate · Thermal</span>
           </button>
 
           <button
@@ -2462,6 +2558,102 @@ export const TelemetryDashboard: React.FC = () => {
                     <td className="px-4 py-2 text-right">
                       <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-950/70 text-emerald-400 border border-emerald-800/70">
                         {rg.sla_tier}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 25: Zero-Knowledge Optical Switch, Sovereign Enclave Migration & Thermal/Power Guard */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                ZK Optical Switch &amp; Sovereign Mesh (mod_zk_optical + mod_sovereign_migrate)
+              </h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {zkOptical ? `${zkOptical.switch_id} · ${zkOptical.frames_proven.toLocaleString()} frames proven` : 'Loading ZK Optical Switch...'}
+              </p>
+            </div>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-sky-950 text-sky-300 border border-sky-800">
+              {sovereignMigrate ? `${sovereignMigrate.total_migrations.toLocaleString()} Handoffs` : '--'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs font-mono">
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">Latest ZK Optical Frame</span>
+              <div className="text-sm font-bold text-sky-300 truncate" title={zkOptical?.last_proof_hex}>
+                {zkOptical ? `λ#${zkOptical.last_lambda_id} · ${zkOptical.last_policy_tag}` : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500">
+                {zkOptical ? `${zkOptical.lanes?.[0]?.switch_ps ?? 14}ps · ${zkOptical.proofs_rejected} rejected` : ''}
+              </span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">Last Sovereign Migration</span>
+              <div className="text-base font-bold text-emerald-400 tabular-nums">
+                {sovereignMigrate ? `${sovereignMigrate.last_migration_us} us` : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500 truncate block">
+                {sovereignMigrate ? `${sovereignMigrate.last_src} -> ${sovereignMigrate.last_dst}` : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1.5 text-xs font-mono">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Active DWDM ZK Lanes</span>
+              <span className="text-sky-300 truncate">
+                {zkOptical ? zkOptical.lanes.map((l) => `λ${l.lambda_id}:${l.band_nm}(${l.switch_ps}ps)`).join(' · ') : '--'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Latest ZK Proof SHA-256</span>
+              <span className="text-emerald-300 truncate" title={zkOptical?.last_proof_hex}>
+                {zkOptical?.last_proof_hex || '--'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">Closed-Loop Thermal &amp; Power Guard (mod_thermal_guard)</h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {thermalGuard ? `${thermalGuard.guard_id} · ${thermalGuard.throttle_triggers} throttles · ${thermalGuard.fault_halts} halts` : 'Loading Thermal Guard...'}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-sky-300 font-bold tabular-nums">
+              {thermalGuard ? `${thermalGuard.telemetry_checks.toLocaleString()} checks` : '--'}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse font-mono text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 text-[11px]">
+                  <th className="px-4 py-2 font-medium">Rack ID</th>
+                  <th className="px-4 py-2 font-medium">Core Temp</th>
+                  <th className="px-4 py-2 font-medium">Power Draw</th>
+                  <th className="px-4 py-2 font-medium text-right">Guard Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(thermalGuard?.racks || []).map((rk) => (
+                  <tr key={rk.rack_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-sky-300 font-bold">Rack #{rk.rack_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">{(rk.temp_mc / 1000).toFixed(1)} °C</td>
+                    <td className="px-4 py-2 text-amber-300 tabular-nums">{rk.watts.toLocaleString()} W</td>
+                    <td className="px-4 py-2 text-right">
+                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-950/70 text-emerald-400 border border-emerald-800/70">
+                        {rk.action}
                       </span>
                     </td>
                   </tr>

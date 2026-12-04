@@ -46,6 +46,9 @@
 #include "modules/mod_photonic_hv.h"
 #include "modules/mod_threshold_bft.h"
 #include "modules/mod_carbon_sla.h"
+#include "modules/mod_zk_optical.h"
+#include "modules/mod_sovereign_migrate.h"
+#include "modules/mod_thermal_guard.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -316,6 +319,18 @@ static void test_config_loader_and_plugins(void) {
     char cs_tier[28] = {0};
     SHE_TEST_ASSERT(she_carbon_sla_route("nordic-hydro", 350U, &cs_gco2, cs_tier, sizeof(cs_tier)) == 0 && strcmp(cs_tier, "ZERO_CARBON_EXPRESS") == 0, "Carbon SLA routes nordic-hydro 350MW with ZERO_CARBON_EXPRESS");
     SHE_TEST_ASSERT(she_carbon_sla_route("coal-unknown", 9999U, &cs_gco2, cs_tier, sizeof(cs_tier)) != 0, "chaos: Carbon SLA rejects unknown region or excessive MW budget");
+
+    char zko_proof[65] = {0};
+    SHE_TEST_ASSERT(she_zk_optical_route(1U, "sovereign-eu", zko_proof, sizeof(zko_proof)) == 0 && strlen(zko_proof) == 64, "ZK Optical routes lambda 1 with 64-hex SHA-256 policy proof");
+    SHE_TEST_ASSERT(she_zk_optical_route(99U, "bypass-rogue", zko_proof, sizeof(zko_proof)) != 0, "chaos: ZK Optical rejects out-of-range lambda or bypass/rogue tag");
+
+    uint64_t mig_us = 0ULL;
+    SHE_TEST_ASSERT(she_sovereign_migrate("eu-frankfurt-snp", "ch-zurich-tdx", &mig_us) == 0 && mig_us > 0ULL && mig_us < 1000ULL, "Sovereign Migrate hands off eu-frankfurt-snp -> ch-zurich-tdx sub-ms");
+    SHE_TEST_ASSERT(she_sovereign_migrate("rogue-node", "eu-frankfurt-snp", &mig_us) != 0, "chaos: Sovereign Migrate rejects untrusted enclave prefix");
+
+    char tg_action[28] = {0};
+    SHE_TEST_ASSERT(she_thermal_guard_check(1U, 64000U, 8200U, tg_action, sizeof(tg_action)) == 0 && strcmp(tg_action, "NOMINAL_COOLING") == 0, "Thermal Guard validates nominal cooling at 64C / 8.2kW");
+    SHE_TEST_ASSERT(she_thermal_guard_check(0U, 120000U, 30000U, tg_action, sizeof(tg_action)) != 0 && strcmp(tg_action, "THERMAL_EMERGENCY_HALT") == 0, "chaos: Thermal Guard halts out-of-bounds rack/thermal/power spike");
 }
 
 int main(void) {
