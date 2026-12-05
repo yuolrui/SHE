@@ -873,6 +873,63 @@ interface CheriMteSnapshot {
   caps: CheriMteCapEntry[];
 }
 
+interface SwarmBeamNodeEntry {
+  node_id: string;
+  au_millidist: number;
+  bandwidth_bps: number;
+  state: string;
+}
+
+interface SwarmBeamSnapshot {
+  module: string;
+  version: string;
+  controller_id: string;
+  beams_steered: number;
+  beam_rejections: number;
+  last_au_millidist: number;
+  last_bw_bps: number;
+  last_node_id: string;
+  nodes: SwarmBeamNodeEntry[];
+}
+
+interface NeutrinoShardEntry {
+  shard_id: string;
+  seq_id: number;
+  tmr_votes: number;
+  hash_hex: string;
+}
+
+interface NeutrinoLedgerSnapshot {
+  module: string;
+  version: string;
+  ledger_id: string;
+  commits_verified: number;
+  seu_corrected: number;
+  last_seq_id: number;
+  last_shard_id: string;
+  last_hash_hex: string;
+  shards: NeutrinoShardEntry[];
+}
+
+interface RtlUnitEntry {
+  unit_id: string;
+  cycle_id: number;
+  gate_count: number;
+  digest_hex: string;
+}
+
+interface RtlEquivSnapshot {
+  module: string;
+  version: string;
+  verifier_id: string;
+  proofs_passed: number;
+  mismatches_trapped: number;
+  last_cycle_id: number;
+  last_unit_id: string;
+  last_digest_hex: string;
+  units: RtlUnitEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -967,6 +1024,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [cryoSwitch, setCryoSwitch] = useState<CryoSwitchSnapshot | null>(null);
   const [lagrangeRelay, setLagrangeRelay] = useState<LagrangeRelaySnapshot | null>(null);
   const [cheriMte, setCheriMte] = useState<CheriMteSnapshot | null>(null);
+  const [swarmBeam, setSwarmBeam] = useState<SwarmBeamSnapshot | null>(null);
+  const [neutrinoLedger, setNeutrinoLedger] = useState<NeutrinoLedgerSnapshot | null>(null);
+  const [rtlEquiv, setRtlEquiv] = useState<RtlEquivSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -977,7 +1037,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1029,6 +1089,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<CryoSwitchSnapshot>('/cryo-switch-status?json=1'),
         queryCEngine<LagrangeRelaySnapshot>('/lagrange-relay-status?json=1'),
         queryCEngine<CheriMteSnapshot>('/cheri-mte-status?json=1'),
+        queryCEngine<SwarmBeamSnapshot>('/swarm-beam-status?json=1'),
+        queryCEngine<NeutrinoLedgerSnapshot>('/neutrino-ledger-status?json=1'),
+        queryCEngine<RtlEquivSnapshot>('/rtl-equiv-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1098,6 +1161,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (cryoRes.data) setCryoSwitch(cryoRes.data);
       if (lagRes.data) setLagrangeRelay(lagRes.data);
       if (cheriRes.data) setCheriMte(cheriRes.data);
+      if (swarmRes.data) setSwarmBeam(swarmRes.data);
+      if (neutRes.data) setNeutrinoLedger(neutRes.data);
+      if (rtlRes.data) setRtlEquiv(rtlRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1446,6 +1512,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase30 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [swarmRes, neutRes, rtlRes] = await Promise.all([
+        queryCEngine<{ node_id: string; au_millidist: number; bandwidth_bps: number }>('/swarm-beam/steer?node=swarm-l5-dyson-01&au_md=1200'),
+        queryCEngine<{ shard_id: string; seq_id: number; hash_hex: string }>('/neutrino-ledger/commit?shard=tmr-core-01&seq=30001'),
+        queryCEngine<{ unit_id: string; cycle_id: number; digest_hex: string }>('/rtl-equiv/verify?unit=alu-pqc-pipe-0&cycle=990400'),
+      ]);
+      if (swarmRes.data && neutRes.data && rtlRes.data) {
+        setActionBanner(
+          `Swarm ${swarmRes.data.node_id} (${(swarmRes.data.bandwidth_bps / 1e12).toFixed(1)} Tbps) · Neutrino ${neutRes.data.shard_id} S#${neutRes.data.seq_id} (${neutRes.data.hash_hex.slice(0, 12)}…) · RTL Equiv ${rtlRes.data.unit_id} C#${rtlRes.data.cycle_id} (${rtlRes.data.digest_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -1667,6 +1752,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>Cryo · Lagrange · CHERI</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase30}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-indigo-950 bg-indigo-300 hover:bg-indigo-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Network className="w-3.5 h-3.5" />
+            <span>Swarm · Neutrino · RTL</span>
           </button>
 
           <button
@@ -3409,6 +3503,101 @@ export const TelemetryDashboard: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-right text-emerald-300 truncate max-w-[160px]" title={cap.cap_hex}>
                       {cap.cap_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 30 Telemetry Row: Dyson Swarm Beam & Neutrino TMR Ledger | RTL-to-C11 Formal Equivalence */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Network className="w-4 h-4 text-indigo-400" />
+                <span>Dyson Swarm Beam &amp; Neutrino TMR Ledger</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {swarmBeam?.controller_id || 'SHE-DYSON-SWARM-BEAM-V1'} · {neutrinoLedger?.ledger_id || 'SHE-TMR-NEUTRINO-LEDGER-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-indigo-300 bg-indigo-950/60 border border-indigo-800/60 px-2 py-0.5 rounded">
+              {swarmBeam?.beams_steered ?? 0} beams / {neutrinoLedger?.commits_verified ?? 0} TMR
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Heliopause BW</div>
+                <div className="text-indigo-300 font-bold tabular-nums">
+                  {((swarmBeam?.last_bw_bps ?? 0) / 1e12).toFixed(1)} Tbps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Distance</div>
+                <div className="text-emerald-300 font-bold tabular-nums">{swarmBeam?.last_au_millidist ?? 0} mAU</div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">SEU Corrected</div>
+                <div className="text-amber-300 font-bold tabular-nums">{neutrinoLedger?.seu_corrected ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(neutrinoLedger?.shards || []).map((sh) => (
+                <div
+                  key={sh.shard_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-indigo-300 font-semibold">{sh.shard_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    S#{sh.seq_id} · {sh.tmr_votes}/3 TMR
+                  </span>
+                  <span className="text-emerald-300 truncate max-w-[130px]" title={sh.hash_hex}>
+                    {sh.hash_hex.slice(0, 12)}…
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                <span>RTL-to-C11 Formal Equivalence Engine</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {rtlEquiv?.verifier_id || 'SHE-RTL-C11-EQUIV-V1'} · Trapped: {rtlEquiv?.mismatches_trapped ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {rtlEquiv?.proofs_passed ?? 0} QED proved
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Silicon Unit</th>
+                  <th className="px-4 py-2">Cycle / Gates</th>
+                  <th className="px-4 py-2 text-right">Equiv Digest</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(rtlEquiv?.units || []).map((u) => (
+                  <tr key={u.unit_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{u.unit_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      C#{u.cycle_id} · {(u.gate_count / 1000).toFixed(1)}k
+                    </td>
+                    <td className="px-4 py-2 text-right text-sky-300 truncate max-w-[160px]" title={u.digest_hex}>
+                      {u.digest_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

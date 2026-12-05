@@ -1348,6 +1348,54 @@ const PRESETS = [
     desc: 'Seals a bounded rx-ring-zero-copy capability descriptor with SHA-256 MTE tag.',
   },
   {
+    name: 'Swarm Beam Status (/swarm-beam-status)',
+    category: 'Phase 30',
+    method: 'GET',
+    path: '/swarm-beam-status?json=1',
+    headers: {},
+    desc: 'Inspects Heliopause Dyson-swarm optical beam-steering nodes and inter-AU link bandwidth.',
+  },
+  {
+    name: 'Steer Swarm Beam (/swarm-beam/steer)',
+    category: 'Phase 30',
+    method: 'GET',
+    path: '/swarm-beam/steer?node=swarm-l5-dyson-01&au_md=1200',
+    headers: {},
+    desc: 'Steers coherent optical compute beam toward swarm-l5-dyson-01 at 1.2 AU.',
+  },
+  {
+    name: 'Neutrino Ledger (/neutrino-ledger-status)',
+    category: 'Phase 30',
+    method: 'GET',
+    path: '/neutrino-ledger-status?json=1',
+    headers: {},
+    desc: 'Inspects radiation-hardened triple-modular consensus shards and SEU corrections.',
+  },
+  {
+    name: 'Commit TMR Shard (/neutrino-ledger/commit)',
+    category: 'Phase 30',
+    method: 'GET',
+    path: '/neutrino-ledger/commit?shard=tmr-core-01&seq=30001',
+    headers: {},
+    desc: 'Commits sequence 30001 on tmr-core-01 with triple-modular quorum and SHA-256 hash.',
+  },
+  {
+    name: 'RTL Equiv Status (/rtl-equiv-status)',
+    category: 'Phase 30',
+    method: 'GET',
+    path: '/rtl-equiv-status?json=1',
+    headers: {},
+    desc: 'Inspects continuous hardware RTL-to-C11 formal equivalence proofs across silicon units.',
+  },
+  {
+    name: 'Verify RTL Unit (/rtl-equiv/verify)',
+    category: 'Phase 30',
+    method: 'GET',
+    path: '/rtl-equiv/verify?unit=alu-pqc-pipe-0&cycle=990400',
+    headers: {},
+    desc: 'Verifies formal RTL equivalence for alu-pqc-pipe-0 at cycle 990400.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1638,7 +1686,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 29)
+            SHE Production Engine Presets (Phases 1 - 30)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>

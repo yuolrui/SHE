@@ -86,6 +86,9 @@
 #include "modules/mod_cryo_switch.h"
 #include "modules/mod_lagrange_relay.h"
 #include "modules/mod_cheri_mte.h"
+#include "modules/mod_swarm_beam.h"
+#include "modules/mod_neutrino_ledger.h"
+#include "modules/mod_rtl_equiv.h"
 #include "core/she_config.h"
 #include "security/she_security.h"
 #include <stdlib.h>
@@ -267,6 +270,9 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     she_plugins_register(srv, mod_cryo_switch_plugin_init());
     she_plugins_register(srv, mod_lagrange_relay_plugin_init());
     she_plugins_register(srv, mod_cheri_mte_plugin_init());
+    she_plugins_register(srv, mod_swarm_beam_plugin_init());
+    she_plugins_register(srv, mod_neutrino_ledger_plugin_init());
+    she_plugins_register(srv, mod_rtl_equiv_plugin_init());
     she_plugins_register(srv, mod_proxy_plugin_init());
     she_plugins_register(srv, mod_deflate_plugin_init());
     she_plugins_register(srv, mod_status_plugin_init());

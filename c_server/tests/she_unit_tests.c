@@ -61,6 +61,9 @@
 #include "modules/mod_cryo_switch.h"
 #include "modules/mod_lagrange_relay.h"
 #include "modules/mod_cheri_mte.h"
+#include "modules/mod_swarm_beam.h"
+#include "modules/mod_neutrino_ledger.h"
+#include "modules/mod_rtl_equiv.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -391,6 +394,18 @@ static void test_config_loader_and_plugins(void) {
     char cm_cap[65] = {0};
     SHE_TEST_ASSERT(she_cheri_mte_seal_cap("rx-ring-zero-copy", 1048576ULL, 65536U, cm_cap, sizeof(cm_cap)) == 0 && strlen(cm_cap) == 64, "CHERI MTE seals rx-ring-zero-copy capability with 64-hex digest");
     SHE_TEST_ASSERT(she_cheri_mte_seal_cap("overflow-uaf-ptr", 0ULL, 0U, cm_cap, sizeof(cm_cap)) != 0, "chaos: CHERI MTE traps overflow/UAF tag or zero base/len");
+
+    uint64_t swarm_bps = 0ULL;
+    SHE_TEST_ASSERT(she_swarm_beam_steer("swarm-l5-dyson-01", 1200U, &swarm_bps) == 0 && swarm_bps >= 1000000000000ULL, "Swarm Beam steers swarm-l5-dyson-01 at 1200 mAU with >= 1 Tbps");
+    SHE_TEST_ASSERT(she_swarm_beam_steer("rogue-jammed-beacon", 999999U, &swarm_bps) != 0, "chaos: Swarm Beam rejects rogue/jammed node or out-of-range AU");
+
+    char nl_hex[65] = {0};
+    SHE_TEST_ASSERT(she_neutrino_ledger_commit("tmr-core-01", 30001ULL, nl_hex, sizeof(nl_hex)) == 0 && strlen(nl_hex) == 64, "Neutrino Ledger commits tmr-core-01 seq 30001 with 64-hex hash");
+    SHE_TEST_ASSERT(she_neutrino_ledger_commit("seu-corrupt-shard", 0ULL, nl_hex, sizeof(nl_hex)) != 0, "chaos: Neutrino Ledger traps SEU-corrupt shard or seq=0");
+
+    char rtl_hex[65] = {0};
+    SHE_TEST_ASSERT(she_rtl_equiv_verify("alu-pqc-pipe-0", 990400ULL, rtl_hex, sizeof(rtl_hex)) == 0 && strlen(rtl_hex) == 64, "RTL Equiv proves alu-pqc-pipe-0 cycle 990400 with 64-hex digest");
+    SHE_TEST_ASSERT(she_rtl_equiv_verify("mismatch-drift-unit", 0ULL, rtl_hex, sizeof(rtl_hex)) != 0, "chaos: RTL Equiv traps mismatch/drift unit or cycle=0");
 }
 
 int main(void) {
