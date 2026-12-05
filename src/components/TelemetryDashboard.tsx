@@ -930,6 +930,63 @@ interface RtlEquivSnapshot {
   units: RtlUnitEntry[];
 }
 
+interface OortLensBeaconEntry {
+  beacon_id: string;
+  arcsec_offset: number;
+  snr_db: number;
+  state: string;
+}
+
+interface OortLensSnapshot {
+  module: string;
+  version: string;
+  tracker_id: string;
+  alignments_locked: number;
+  doppler_rejects: number;
+  last_arcsec_offset: number;
+  last_snr_db: number;
+  last_beacon_id: string;
+  beacons: OortLensBeaconEntry[];
+}
+
+interface AdiabaticRailEntry {
+  rail_id: number;
+  pj_budget: number;
+  ops_budget: number;
+  state: string;
+}
+
+interface AdiabaticGateSnapshot {
+  module: string;
+  version: string;
+  governor_id: string;
+  budgets_enforced: number;
+  dissipation_faults: number;
+  last_rail_id: number;
+  last_pj_budget: number;
+  last_ops_budget: number;
+  rails: AdiabaticRailEntry[];
+}
+
+interface MicroHvCapsuleEntry {
+  domain_id: string;
+  lemma_id: number;
+  proof_depth: number;
+  proof_hex: string;
+}
+
+interface MicroHvSynthSnapshot {
+  module: string;
+  version: string;
+  synth_id: string;
+  capsules_proved: number;
+  unsound_rejected: number;
+  last_lemma_id: number;
+  last_domain_id: string;
+  last_proof_hex: string;
+  capsules: MicroHvCapsuleEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -1027,6 +1084,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [swarmBeam, setSwarmBeam] = useState<SwarmBeamSnapshot | null>(null);
   const [neutrinoLedger, setNeutrinoLedger] = useState<NeutrinoLedgerSnapshot | null>(null);
   const [rtlEquiv, setRtlEquiv] = useState<RtlEquivSnapshot | null>(null);
+  const [oortLens, setOortLens] = useState<OortLensSnapshot | null>(null);
+  const [adiabaticGate, setAdiabaticGate] = useState<AdiabaticGateSnapshot | null>(null);
+  const [microHv, setMicroHv] = useState<MicroHvSynthSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1037,7 +1097,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1092,6 +1152,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<SwarmBeamSnapshot>('/swarm-beam-status?json=1'),
         queryCEngine<NeutrinoLedgerSnapshot>('/neutrino-ledger-status?json=1'),
         queryCEngine<RtlEquivSnapshot>('/rtl-equiv-status?json=1'),
+        queryCEngine<OortLensSnapshot>('/oort-lens-status?json=1'),
+        queryCEngine<AdiabaticGateSnapshot>('/adiabatic-gate-status?json=1'),
+        queryCEngine<MicroHvSynthSnapshot>('/micro-hv-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1164,6 +1227,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (swarmRes.data) setSwarmBeam(swarmRes.data);
       if (neutRes.data) setNeutrinoLedger(neutRes.data);
       if (rtlRes.data) setRtlEquiv(rtlRes.data);
+      if (oortRes.data) setOortLens(oortRes.data);
+      if (adiaRes.data) setAdiabaticGate(adiaRes.data);
+      if (mhvRes.data) setMicroHv(mhvRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1531,6 +1597,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase31 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [oortRes, adiaRes, mhvRes] = await Promise.all([
+        queryCEngine<{ beacon_id: string; arcsec_offset: number; snr_db: number }>('/oort-lens/align?beacon=sgl-focal-550au&arcsec=42'),
+        queryCEngine<{ rail_id: number; pj_budget: number; ops_budget: number }>('/adiabatic-gate/budget?rail=1&pj=450'),
+        queryCEngine<{ domain_id: string; lemma_id: number; proof_hex: string }>('/micro-hv/synth?domain=iommu-zero-copy-hv&lemma=31001'),
+      ]);
+      if (oortRes.data && adiaRes.data && mhvRes.data) {
+        setActionBanner(
+          `Oort ${oortRes.data.beacon_id} ${oortRes.data.arcsec_offset}" (${oortRes.data.snr_db} dB) · Adiabatic Rail#${adiaRes.data.rail_id} ${adiaRes.data.pj_budget}pJ (${(adiaRes.data.ops_budget / 1e9).toFixed(0)} Gops) · MicroHV ${mhvRes.data.domain_id} L#${mhvRes.data.lemma_id} (${mhvRes.data.proof_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -1761,6 +1846,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Network className="w-3.5 h-3.5" />
             <span>Swarm · Neutrino · RTL</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase31}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-violet-950 bg-violet-300 hover:bg-violet-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>Oort · Adiabatic · MicroHV</span>
           </button>
 
           <button
@@ -3598,6 +3692,99 @@ export const TelemetryDashboard: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-right text-sky-300 truncate max-w-[160px]" title={u.digest_hex}>
                       {u.digest_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 31 Telemetry Row: Oort Lens & Adiabatic Gate | Micro-Hypervisor Coq/SMT Synthesis */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Zap className="w-4 h-4 text-violet-400" />
+                <span>Oort Grav-Lens &amp; Adiabatic Logic Governor</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {oortLens?.tracker_id || 'SHE-OORT-GRAV-LENS-V1'} · {adiabaticGate?.governor_id || 'SHE-ADIABATIC-GATE-GOV-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-violet-300 bg-violet-950/60 border border-violet-800/60 px-2 py-0.5 rounded">
+              {oortLens?.alignments_locked ?? 0} locks / {adiabaticGate?.budgets_enforced ?? 0} rails
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Oort SNR</div>
+                <div className="text-violet-300 font-bold tabular-nums">{oortLens?.last_snr_db ?? 0} dB</div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Adiabatic Ops</div>
+                <div className="text-emerald-300 font-bold tabular-nums">
+                  {((adiabaticGate?.last_ops_budget ?? 0) / 1e9).toFixed(0)} Gops
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Power Floor</div>
+                <div className="text-amber-300 font-bold tabular-nums">{adiabaticGate?.last_pj_budget ?? 0} pJ</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(oortLens?.beacons || []).map((b) => (
+                <div
+                  key={b.beacon_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-violet-300 font-semibold">{b.beacon_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    {b.arcsec_offset}&quot; · {b.snr_db} dB
+                  </span>
+                  <span className="text-emerald-300 text-[11px]">{b.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-fuchsia-400" />
+                <span>Micro-Hypervisor Coq/SMT Synthesis</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {microHv?.synth_id || 'SHE-MICRO-HV-SYNTH-V1'} · Unsound Rejected: {microHv?.unsound_rejected ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-fuchsia-300 bg-fuchsia-950/60 border border-fuchsia-800/60 px-2 py-0.5 rounded">
+              {microHv?.capsules_proved ?? 0} proved
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Capsule Domain</th>
+                  <th className="px-4 py-2">Lemma / Depth</th>
+                  <th className="px-4 py-2 text-right">Coq Proof</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(microHv?.capsules || []).map((cp) => (
+                  <tr key={cp.domain_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-fuchsia-300 font-bold">{cp.domain_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      L#{cp.lemma_id} · d={cp.proof_depth}
+                    </td>
+                    <td className="px-4 py-2 text-right text-emerald-300 truncate max-w-[160px]" title={cp.proof_hex}>
+                      {cp.proof_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

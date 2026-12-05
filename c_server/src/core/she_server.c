@@ -89,6 +89,9 @@
 #include "modules/mod_swarm_beam.h"
 #include "modules/mod_neutrino_ledger.h"
 #include "modules/mod_rtl_equiv.h"
+#include "modules/mod_oort_lens.h"
+#include "modules/mod_adiabatic_gate.h"
+#include "modules/mod_micro_hv_synth.h"
 #include "core/she_config.h"
 #include "security/she_security.h"
 #include <stdlib.h>
@@ -273,6 +276,9 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     she_plugins_register(srv, mod_swarm_beam_plugin_init());
     she_plugins_register(srv, mod_neutrino_ledger_plugin_init());
     she_plugins_register(srv, mod_rtl_equiv_plugin_init());
+    she_plugins_register(srv, mod_oort_lens_plugin_init());
+    she_plugins_register(srv, mod_adiabatic_gate_plugin_init());
+    she_plugins_register(srv, mod_micro_hv_synth_plugin_init());
     she_plugins_register(srv, mod_proxy_plugin_init());
     she_plugins_register(srv, mod_deflate_plugin_init());
     she_plugins_register(srv, mod_status_plugin_init());

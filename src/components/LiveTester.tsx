@@ -1396,6 +1396,54 @@ const PRESETS = [
     desc: 'Verifies formal RTL equivalence for alu-pqc-pipe-0 at cycle 990400.',
   },
   {
+    name: 'Oort Lens Status (/oort-lens-status)',
+    category: 'Phase 31',
+    method: 'GET',
+    path: '/oort-lens-status?json=1',
+    headers: {},
+    desc: 'Inspects solar gravitational-lens coherent optical beacon alignments and SNR.',
+  },
+  {
+    name: 'Align Oort Lens (/oort-lens/align)',
+    category: 'Phase 31',
+    method: 'GET',
+    path: '/oort-lens/align?beacon=sgl-focal-550au&arcsec=42',
+    headers: {},
+    desc: 'Locks sub-arcsecond solar gravitational-lens focal alignment on sgl-focal-550au.',
+  },
+  {
+    name: 'Adiabatic Gate (/adiabatic-gate-status)',
+    category: 'Phase 31',
+    method: 'GET',
+    path: '/adiabatic-gate-status?json=1',
+    headers: {},
+    desc: 'Inspects reversible adiabatic superconducting logic rails and pJ budgets.',
+  },
+  {
+    name: 'Enforce Adiabatic (/adiabatic-gate/budget)',
+    category: 'Phase 31',
+    method: 'GET',
+    path: '/adiabatic-gate/budget?rail=1&pj=450',
+    headers: {},
+    desc: 'Enforces 450 pJ reversible logic budget on superconducting rail 1.',
+  },
+  {
+    name: 'Micro-HV Status (/micro-hv-status)',
+    category: 'Phase 31',
+    method: 'GET',
+    path: '/micro-hv-status?json=1',
+    headers: {},
+    desc: 'Inspects Coq/SMT-verified zero-defect C11 micro-hypervisor isolation capsules.',
+  },
+  {
+    name: 'Synth Micro-HV (/micro-hv/synth)',
+    category: 'Phase 31',
+    method: 'GET',
+    path: '/micro-hv/synth?domain=iommu-zero-copy-hv&lemma=31001',
+    headers: {},
+    desc: 'Synthesizes iommu-zero-copy-hv proof capsule for lemma 31001.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1686,7 +1734,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 30)
+            SHE Production Engine Presets (Phases 1 - 31)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>

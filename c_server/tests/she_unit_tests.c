@@ -64,6 +64,9 @@
 #include "modules/mod_swarm_beam.h"
 #include "modules/mod_neutrino_ledger.h"
 #include "modules/mod_rtl_equiv.h"
+#include "modules/mod_oort_lens.h"
+#include "modules/mod_adiabatic_gate.h"
+#include "modules/mod_micro_hv_synth.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -406,6 +409,18 @@ static void test_config_loader_and_plugins(void) {
     char rtl_hex[65] = {0};
     SHE_TEST_ASSERT(she_rtl_equiv_verify("alu-pqc-pipe-0", 990400ULL, rtl_hex, sizeof(rtl_hex)) == 0 && strlen(rtl_hex) == 64, "RTL Equiv proves alu-pqc-pipe-0 cycle 990400 with 64-hex digest");
     SHE_TEST_ASSERT(she_rtl_equiv_verify("mismatch-drift-unit", 0ULL, rtl_hex, sizeof(rtl_hex)) != 0, "chaos: RTL Equiv traps mismatch/drift unit or cycle=0");
+
+    uint64_t oort_snr = 0ULL;
+    SHE_TEST_ASSERT(she_oort_lens_align("sgl-focal-550au", 42U, &oort_snr) == 0 && oort_snr >= 48ULL, "Oort Lens locks sgl-focal-550au at 42 arcsec with >= 48 dB SNR");
+    SHE_TEST_ASSERT(she_oort_lens_align("rogue-jammed-oort", 9999U, &oort_snr) != 0, "chaos: Oort Lens rejects rogue/jammed beacon or out-of-range arcsec");
+
+    uint64_t adia_ops = 0ULL;
+    SHE_TEST_ASSERT(she_adiabatic_gate_budget(1U, 450U, &adia_ops) == 0 && adia_ops >= 45000000000ULL, "Adiabatic Gate enforces rail 1 at 450 pJ with >= 45 Gops");
+    SHE_TEST_ASSERT(she_adiabatic_gate_budget(99U, 1U, &adia_ops) != 0, "chaos: Adiabatic Gate rejects out-of-range rail or sub-minimum pJ");
+
+    char mhv_hex[65] = {0};
+    SHE_TEST_ASSERT(she_micro_hv_synth("iommu-zero-copy-hv", 31001ULL, mhv_hex, sizeof(mhv_hex)) == 0 && strlen(mhv_hex) == 64, "Micro HV Synth proves iommu-zero-copy-hv lemma 31001 with 64-hex proof");
+    SHE_TEST_ASSERT(she_micro_hv_synth("unsafe-bypass-hv", 0ULL, mhv_hex, sizeof(mhv_hex)) != 0, "chaos: Micro HV Synth rejects unsafe domain or lemma=0");
 }
 
 int main(void) {
