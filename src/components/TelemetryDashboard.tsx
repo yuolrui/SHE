@@ -987,6 +987,63 @@ interface MicroHvSynthSnapshot {
   capsules: MicroHvCapsuleEntry[];
 }
 
+interface PulsarClockEntry {
+  pulsar_id: string;
+  mjd_ticks: number;
+  jitter_as: number;
+  state: string;
+}
+
+interface PulsarClockSnapshot {
+  module: string;
+  version: string;
+  tracker_id: string;
+  syncs_locked: number;
+  drift_rejects: number;
+  last_mjd_ticks: number;
+  last_jitter_as: number;
+  last_pulsar_id: string;
+  clocks: PulsarClockEntry[];
+}
+
+interface VacuumTdmChannelEntry {
+  channel_id: number;
+  squeeze_db: number;
+  slots_hz: number;
+  state: string;
+}
+
+interface VacuumTdmSnapshot {
+  module: string;
+  version: string;
+  arbiter_id: string;
+  slots_allocated: number;
+  decoherence_rejects: number;
+  last_channel_id: number;
+  last_squeeze_db: number;
+  last_slots_hz: number;
+  channels: VacuumTdmChannelEntry[];
+}
+
+interface CausalConeEpochEntry {
+  epoch_id: string;
+  causal_seq: number;
+  cone_hops: number;
+  seal_hex: string;
+}
+
+interface CausalConeSnapshot {
+  module: string;
+  version: string;
+  ledger_id: string;
+  commits_sealed: number;
+  acausal_rejected: number;
+  last_causal_seq: number;
+  last_epoch_id: string;
+  last_seal_hex: string;
+  epochs: CausalConeEpochEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -1087,6 +1144,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [oortLens, setOortLens] = useState<OortLensSnapshot | null>(null);
   const [adiabaticGate, setAdiabaticGate] = useState<AdiabaticGateSnapshot | null>(null);
   const [microHv, setMicroHv] = useState<MicroHvSynthSnapshot | null>(null);
+  const [pulsarClock, setPulsarClock] = useState<PulsarClockSnapshot | null>(null);
+  const [vacuumTdm, setVacuumTdm] = useState<VacuumTdmSnapshot | null>(null);
+  const [causalCone, setCausalCone] = useState<CausalConeSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1097,7 +1157,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1155,6 +1215,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<OortLensSnapshot>('/oort-lens-status?json=1'),
         queryCEngine<AdiabaticGateSnapshot>('/adiabatic-gate-status?json=1'),
         queryCEngine<MicroHvSynthSnapshot>('/micro-hv-status?json=1'),
+        queryCEngine<PulsarClockSnapshot>('/pulsar-clock-status?json=1'),
+        queryCEngine<VacuumTdmSnapshot>('/vacuum-tdm-status?json=1'),
+        queryCEngine<CausalConeSnapshot>('/causal-cone-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1230,6 +1293,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (oortRes.data) setOortLens(oortRes.data);
       if (adiaRes.data) setAdiabaticGate(adiaRes.data);
       if (mhvRes.data) setMicroHv(mhvRes.data);
+      if (psrRes.data) setPulsarClock(psrRes.data);
+      if (vtdmRes.data) setVacuumTdm(vtdmRes.data);
+      if (ccRes.data) setCausalCone(ccRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1616,6 +1682,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase32 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [psrRes, vtdmRes, ccRes] = await Promise.all([
+        queryCEngine<{ pulsar_id: string; mjd_ticks: number; jitter_as: number }>('/pulsar-clock/sync?pulsar=psr-j0437-4715&mjd=60912'),
+        queryCEngine<{ channel_id: number; squeeze_db: number; slots_hz: number }>('/vacuum-tdm/allocate?channel=1&squeeze=15'),
+        queryCEngine<{ epoch_id: string; causal_seq: number; seal_hex: string }>('/causal-cone/commit?epoch=lorentz-eu-01&seq=32001'),
+      ]);
+      if (psrRes.data && vtdmRes.data && ccRes.data) {
+        setActionBanner(
+          `Pulsar ${psrRes.data.pulsar_id} MJD#${psrRes.data.mjd_ticks} (${psrRes.data.jitter_as} as) · Vacuum Ch#${vtdmRes.data.channel_id} ${vtdmRes.data.squeeze_db}dB (${(vtdmRes.data.slots_hz / 1e12).toFixed(0)} THz) · Causal ${ccRes.data.epoch_id} S#${ccRes.data.causal_seq} (${ccRes.data.seal_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -1855,6 +1940,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Zap className="w-3.5 h-3.5" />
             <span>Oort · Adiabatic · MicroHV</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase32}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-950 bg-emerald-300 hover:bg-emerald-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Pulsar · Vacuum · Causal</span>
           </button>
 
           <button
@@ -3785,6 +3879,99 @@ export const TelemetryDashboard: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-right text-emerald-300 truncate max-w-[160px]" title={cp.proof_hex}>
                       {cp.proof_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 32 Telemetry Row: Pulsar Clock & Vacuum TDM | Light-Cone Causal Replication Ledger */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-emerald-400" />
+                <span>Pulsar Barycentric Clock &amp; Vacuum TDM</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {pulsarClock?.tracker_id || 'SHE-PULSAR-CLOCK-SYNC-V1'} · {vacuumTdm?.arbiter_id || 'SHE-VACUUM-TDM-ARBITER-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {pulsarClock?.syncs_locked ?? 0} syncs / {vacuumTdm?.slots_allocated ?? 0} slots
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Timing Jitter</div>
+                <div className="text-emerald-300 font-bold tabular-nums">{pulsarClock?.last_jitter_as ?? 0} as</div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">TDM Capacity</div>
+                <div className="text-cyan-300 font-bold tabular-nums">
+                  {((vacuumTdm?.last_slots_hz ?? 0) / 1e12).toFixed(0)} THz
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Vacuum Squeeze</div>
+                <div className="text-amber-300 font-bold tabular-nums">{vacuumTdm?.last_squeeze_db ?? 0} dB</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(pulsarClock?.clocks || []).map((c) => (
+                <div
+                  key={c.pulsar_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-emerald-300 font-semibold">{c.pulsar_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    MJD {c.mjd_ticks} · {c.jitter_as} as
+                  </span>
+                  <span className="text-cyan-300 text-[11px]">{c.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-cyan-400" />
+                <span>Light-Cone Causal Replication Ledger</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {causalCone?.ledger_id || 'SHE-CAUSAL-CONE-LEDGER-V1'} · Acausal Blocked: {causalCone?.acausal_rejected ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-cyan-300 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">
+              {causalCone?.commits_sealed ?? 0} sealed
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Epoch ID</th>
+                  <th className="px-4 py-2">Causal Seq / Hops</th>
+                  <th className="px-4 py-2 text-right">Light-Cone Seal</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(causalCone?.epochs || []).map((ep) => (
+                  <tr key={ep.epoch_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-cyan-300 font-bold">{ep.epoch_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      S#{ep.causal_seq} · {ep.cone_hops} hops
+                    </td>
+                    <td className="px-4 py-2 text-right text-emerald-300 truncate max-w-[160px]" title={ep.seal_hex}>
+                      {ep.seal_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

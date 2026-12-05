@@ -92,6 +92,9 @@
 #include "modules/mod_oort_lens.h"
 #include "modules/mod_adiabatic_gate.h"
 #include "modules/mod_micro_hv_synth.h"
+#include "modules/mod_pulsar_clock.h"
+#include "modules/mod_vacuum_tdm.h"
+#include "modules/mod_causal_cone.h"
 #include "core/she_config.h"
 #include "security/she_security.h"
 #include <stdlib.h>
@@ -279,6 +282,9 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     she_plugins_register(srv, mod_oort_lens_plugin_init());
     she_plugins_register(srv, mod_adiabatic_gate_plugin_init());
     she_plugins_register(srv, mod_micro_hv_synth_plugin_init());
+    she_plugins_register(srv, mod_pulsar_clock_plugin_init());
+    she_plugins_register(srv, mod_vacuum_tdm_plugin_init());
+    she_plugins_register(srv, mod_causal_cone_plugin_init());
     she_plugins_register(srv, mod_proxy_plugin_init());
     she_plugins_register(srv, mod_deflate_plugin_init());
     she_plugins_register(srv, mod_status_plugin_init());

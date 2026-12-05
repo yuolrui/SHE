@@ -1444,6 +1444,54 @@ const PRESETS = [
     desc: 'Synthesizes iommu-zero-copy-hv proof capsule for lemma 31001.',
   },
   {
+    name: 'Pulsar Clock (/pulsar-clock-status)',
+    category: 'Phase 32',
+    method: 'GET',
+    path: '/pulsar-clock-status?json=1',
+    headers: {},
+    desc: 'Inspects relativistic millisecond-pulsar barycentric clock synchronization.',
+  },
+  {
+    name: 'Sync Pulsar Clock (/pulsar-clock/sync)',
+    category: 'Phase 32',
+    method: 'GET',
+    path: '/pulsar-clock/sync?pulsar=psr-j0437-4715&mjd=60912',
+    headers: {},
+    desc: 'Locks barycentric Doppler-free clock sync on psr-j0437-4715.',
+  },
+  {
+    name: 'Vacuum TDM (/vacuum-tdm-status)',
+    category: 'Phase 32',
+    method: 'GET',
+    path: '/vacuum-tdm-status?json=1',
+    headers: {},
+    desc: 'Inspects vacuum-squeezed attosecond optical TDM arbiter channels.',
+  },
+  {
+    name: 'Alloc Vacuum TDM (/vacuum-tdm/allocate)',
+    category: 'Phase 32',
+    method: 'GET',
+    path: '/vacuum-tdm/allocate?channel=1&squeeze=15',
+    headers: {},
+    desc: 'Allocates 15 THz quantum-noise-limited slots at 15 dB squeezing.',
+  },
+  {
+    name: 'Causal Cone (/causal-cone-status)',
+    category: 'Phase 32',
+    method: 'GET',
+    path: '/causal-cone-status?json=1',
+    headers: {},
+    desc: 'Inspects light-cone causal-order formal HTTP replication ledger.',
+  },
+  {
+    name: 'Commit Causal Cone (/causal-cone/commit)',
+    category: 'Phase 32',
+    method: 'GET',
+    path: '/causal-cone/commit?epoch=lorentz-eu-01&seq=32001',
+    headers: {},
+    desc: 'Seals lorentz-eu-01 causal sequence 32001 with SHA-256 light-cone digest.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1734,7 +1782,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 31)
+            SHE Production Engine Presets (Phases 1 - 32)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>

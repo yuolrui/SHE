@@ -67,6 +67,9 @@
 #include "modules/mod_oort_lens.h"
 #include "modules/mod_adiabatic_gate.h"
 #include "modules/mod_micro_hv_synth.h"
+#include "modules/mod_pulsar_clock.h"
+#include "modules/mod_vacuum_tdm.h"
+#include "modules/mod_causal_cone.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -421,6 +424,18 @@ static void test_config_loader_and_plugins(void) {
     char mhv_hex[65] = {0};
     SHE_TEST_ASSERT(she_micro_hv_synth("iommu-zero-copy-hv", 31001ULL, mhv_hex, sizeof(mhv_hex)) == 0 && strlen(mhv_hex) == 64, "Micro HV Synth proves iommu-zero-copy-hv lemma 31001 with 64-hex proof");
     SHE_TEST_ASSERT(she_micro_hv_synth("unsafe-bypass-hv", 0ULL, mhv_hex, sizeof(mhv_hex)) != 0, "chaos: Micro HV Synth rejects unsafe domain or lemma=0");
+
+    uint64_t psr_jitter = 0ULL;
+    SHE_TEST_ASSERT(she_pulsar_clock_sync("psr-j0437-4715", 60912ULL, &psr_jitter) == 0 && psr_jitter > 0ULL && psr_jitter < 50ULL, "Pulsar Clock syncs psr-j0437-4715 MJD 60912 with sub-50as jitter");
+    SHE_TEST_ASSERT(she_pulsar_clock_sync("rogue-spoof-pulsar", 0ULL, &psr_jitter) != 0, "chaos: Pulsar Clock rejects rogue/spoof pulsar or mjd=0");
+
+    uint64_t vtdm_slots = 0ULL;
+    SHE_TEST_ASSERT(she_vacuum_tdm_allocate(1U, 15U, &vtdm_slots) == 0 && vtdm_slots >= 15000000000000ULL, "Vacuum TDM allocates channel 1 at 15dB with >= 15 THz optical slots");
+    SHE_TEST_ASSERT(she_vacuum_tdm_allocate(99U, 1U, &vtdm_slots) != 0, "chaos: Vacuum TDM rejects out-of-range channel or sub-minimum squeeze");
+
+    char cc_seal[65] = {0};
+    SHE_TEST_ASSERT(she_causal_cone_commit("lorentz-eu-01", 32001ULL, cc_seal, sizeof(cc_seal)) == 0 && strlen(cc_seal) == 64, "Causal Cone commits lorentz-eu-01 seq 32001 with 64-hex seal");
+    SHE_TEST_ASSERT(she_causal_cone_commit("acausal-paradox-fork", 0ULL, cc_seal, sizeof(cc_seal)) != 0, "chaos: Causal Cone rejects acausal/paradox epoch or seq=0");
 }
 
 int main(void) {
