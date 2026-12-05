@@ -55,6 +55,9 @@
 #include "modules/mod_orbital_cluster.h"
 #include "modules/mod_microcode_evolve.h"
 #include "modules/mod_bio_quorum.h"
+#include "modules/mod_agi_fabric.h"
+#include "modules/mod_silicon_heal.h"
+#include "modules/mod_zk_invariance.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -361,6 +364,18 @@ static void test_config_loader_and_plugins(void) {
     char bq_hex[65] = {0};
     SHE_TEST_ASSERT(she_bio_quorum_authorize("kernel-microcode-commit", 5U, bq_hex, sizeof(bq_hex)) == 0 && strlen(bq_hex) == 64, "Bio Quorum authorizes kernel-microcode-commit with 5 signers and 64-hex PQC seal");
     SHE_TEST_ASSERT(she_bio_quorum_authorize("spoof-op", 1U, bq_hex, sizeof(bq_hex)) != 0, "chaos: Bio Quorum rejects spoofed op or quorum < 3");
+
+    char af_hex[65] = {0};
+    SHE_TEST_ASSERT(she_agi_fabric_dispatch("eu-sovereign-core", 90210ULL, af_hex, sizeof(af_hex)) == 0 && strlen(af_hex) == 64, "AGI Fabric dispatches eu-sovereign-core tensor 90210 with 64-hex sovereign route");
+    SHE_TEST_ASSERT(she_agi_fabric_dispatch("sanctioned-leak-node", 0ULL, af_hex, sizeof(af_hex)) != 0, "chaos: AGI Fabric blocks sanctioned/leak region or tensor=0");
+
+    uint32_t sh_mv = 0U;
+    SHE_TEST_ASSERT(she_silicon_heal_lane(1U, 12U, &sh_mv) == 0 && sh_mv >= 285U, "Silicon Heal recovers die 1 lane 12 with eye margin >= 285mV");
+    SHE_TEST_ASSERT(she_silicon_heal_lane(0U, 999U, &sh_mv) != 0, "chaos: Silicon Heal rejects die_id=0 or out-of-range lane");
+
+    char zki_hex[65] = {0};
+    SHE_TEST_ASSERT(she_zk_invariance_prove("zero-cross-tenant-leak", 2801ULL, zki_hex, sizeof(zki_hex)) == 0 && strlen(zki_hex) == 64, "ZK Invariance proves zero-cross-tenant-leak epoch 2801 with 64-hex proof");
+    SHE_TEST_ASSERT(she_zk_invariance_prove("violate-bypass-rule", 0ULL, zki_hex, sizeof(zki_hex)) != 0, "chaos: ZK Invariance rejects violate/bypass rule or epoch=0");
 }
 
 int main(void) {

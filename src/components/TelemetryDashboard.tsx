@@ -756,6 +756,64 @@ interface BioQuorumSnapshot {
   ops: BioQuorumOpEntry[];
 }
 
+interface AgiFabricNodeEntry {
+  region: string;
+  tensor_id: number;
+  coherence_bps: number;
+  route_hex: string;
+}
+
+interface AgiFabricSnapshot {
+  module: string;
+  version: string;
+  fabric_id: string;
+  dispatches_completed: number;
+  boundary_blocks: number;
+  last_tensor_id: number;
+  last_region: string;
+  last_route_hex: string;
+  nodes: AgiFabricNodeEntry[];
+}
+
+interface SiliconDieEntry {
+  die_id: number;
+  lane_idx: number;
+  eye_margin_mv: number;
+  skew_fs: number;
+  state: string;
+}
+
+interface SiliconHealSnapshot {
+  module: string;
+  version: string;
+  healer_id: string;
+  recoveries_completed: number;
+  fault_rejections: number;
+  last_die_id: number;
+  last_lane_idx: number;
+  last_margin_mv: number;
+  last_skew_fs: number;
+  dies: SiliconDieEntry[];
+}
+
+interface ZkInvarianceEntry {
+  invariant_id: string;
+  epoch_id: number;
+  proof_hex: string;
+}
+
+interface ZkInvarianceSnapshot {
+  module: string;
+  version: string;
+  prover_id: string;
+  proofs_verified: number;
+  drift_blocked: number;
+  last_epoch_id: number;
+  last_invariant_id: string;
+  last_proof_hex: string;
+  proofs: ZkInvarianceEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -844,6 +902,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [orbitalCluster, setOrbitalCluster] = useState<OrbitalClusterSnapshot | null>(null);
   const [microcodeEvolve, setMicrocodeEvolve] = useState<MicrocodeEvolveSnapshot | null>(null);
   const [bioQuorum, setBioQuorum] = useState<BioQuorumSnapshot | null>(null);
+  const [agiFabric, setAgiFabric] = useState<AgiFabricSnapshot | null>(null);
+  const [siliconHeal, setSiliconHeal] = useState<SiliconHealSnapshot | null>(null);
+  const [zkInvariance, setZkInvariance] = useState<ZkInvarianceSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -854,7 +915,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -900,6 +961,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<OrbitalClusterSnapshot>('/orbital-cluster-status?json=1'),
         queryCEngine<MicrocodeEvolveSnapshot>('/microcode-evolve-status?json=1'),
         queryCEngine<BioQuorumSnapshot>('/bio-quorum-status?json=1'),
+        queryCEngine<AgiFabricSnapshot>('/agi-fabric-status?json=1'),
+        queryCEngine<SiliconHealSnapshot>('/silicon-heal-status?json=1'),
+        queryCEngine<ZkInvarianceSnapshot>('/zk-invariance-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -963,6 +1027,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (ocRes.data) setOrbitalCluster(ocRes.data);
       if (mceRes.data) setMicrocodeEvolve(mceRes.data);
       if (bqRes.data) setBioQuorum(bqRes.data);
+      if (afRes.data) setAgiFabric(afRes.data);
+      if (shlRes.data) setSiliconHeal(shlRes.data);
+      if (zkiRes.data) setZkInvariance(zkiRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1272,6 +1339,26 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase28 = async () => {
+    setIsActionRunning(true);
+    setActionBanner(null);
+    try {
+      const [afRes, shlRes, zkiRes] = await Promise.all([
+        queryCEngine<{ region: string; tensor_id: number; route_hex: string }>('/agi-fabric/dispatch?region=eu-sovereign-core&tensor=90210'),
+        queryCEngine<{ die_id: number; lane_idx: number; eye_margin_mv: number; skew_fs: number }>('/silicon-heal/recover?die=1&lane=12'),
+        queryCEngine<{ invariant_id: string; epoch_id: number; proof_hex: string }>('/zk-invariance/prove?invariant=zero-cross-tenant-leak&epoch=2801'),
+      ]);
+      if (afRes.data && shlRes.data && zkiRes.data) {
+        setActionBanner(
+          `AGI Fabric ${afRes.data.region} T#${afRes.data.tensor_id} (${afRes.data.route_hex.slice(0, 12)}…) · Silicon Die#${shlRes.data.die_id} L${shlRes.data.lane_idx} ${shlRes.data.eye_margin_mv}mV/${shlRes.data.skew_fs}fs · ZK Invariance ${zkiRes.data.invariant_id} E#${zkiRes.data.epoch_id} (${zkiRes.data.proof_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -1475,6 +1562,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Cpu className="w-3.5 h-3.5" />
             <span>Orbital AI · Silicon · Bio Quorum</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase28}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-950 bg-amber-300 hover:bg-amber-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>AGI Fabric · Heal · Invariance</span>
           </button>
 
           <button
@@ -3032,6 +3128,98 @@ export const TelemetryDashboard: React.FC = () => {
                     <td className="px-4 py-2 text-slate-200 tabular-nums">{op.signers} / 11 hardware roots</td>
                     <td className="px-4 py-2 text-right text-sky-300 truncate max-w-[160px]" title={op.seal_hex}>
                       {op.seal_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 28: Planetary AGI Sovereign Substrate, Self-Healing Photonic Silicon & Continuous ZK Invariance */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Planetary AGI Fabric &amp; Self-Healing Silicon (mod_agi_fabric + mod_silicon_heal)
+              </h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {agiFabric ? `${agiFabric.fabric_id} · ${agiFabric.dispatches_completed.toLocaleString()} tensors routed` : 'Loading AGI Fabric...'}
+              </p>
+            </div>
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-800">
+              {siliconHeal ? `${siliconHeal.recoveries_completed.toLocaleString()} Heals` : '--'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs font-mono">
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">Latest Sovereign Corridor</span>
+              <div className="text-sm font-bold text-amber-300 truncate">
+                {agiFabric ? agiFabric.last_region : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500 truncate block">
+                {agiFabric ? `Tensor #${agiFabric.last_tensor_id} · ${agiFabric.boundary_blocks} blocked` : ''}
+              </span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1">
+              <span className="text-slate-400 text-[11px]">Silicon Eye Margin &amp; CDR</span>
+              <div className="text-base font-bold text-emerald-400 tabular-nums">
+                {siliconHeal ? `${siliconHeal.last_margin_mv} mV` : '--'}
+              </div>
+              <span className="text-[10px] text-slate-500 truncate block">
+                {siliconHeal ? `Die #${siliconHeal.last_die_id} Lane ${siliconHeal.last_lane_idx} · ${siliconHeal.last_skew_fs} fs` : ''}
+              </span>
+            </div>
+          </div>
+
+          <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 space-y-1.5 text-xs font-mono">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Active Silicon Dies</span>
+              <span className="text-amber-300 truncate">
+                {siliconHeal ? siliconHeal.dies.map((d) => `D${d.die_id}:L${d.lane_idx}(${d.eye_margin_mv}mV/${d.skew_fs}fs)`).join(' · ') : '--'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400 shrink-0">Latest AGI Route SHA-256</span>
+              <span className="text-emerald-300 truncate" title={agiFabric?.last_route_hex}>
+                {agiFabric?.last_route_hex || '--'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="lg:col-span-6 bg-slate-900/70 border border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white">Continuous ZK Policy Invariance Prover (mod_zk_invariance)</h3>
+              <p className="text-[11px] font-mono text-slate-400">
+                {zkInvariance ? `${zkInvariance.prover_id} · ${zkInvariance.drift_blocked} drift blocked` : 'Loading ZK Invariance...'}
+              </p>
+            </div>
+            <span className="text-[11px] font-mono text-amber-300 font-bold tabular-nums">
+              {zkInvariance ? `${zkInvariance.proofs_verified.toLocaleString()} proven` : '--'}
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse font-mono text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 bg-slate-950/60 text-slate-400 text-[11px]">
+                  <th className="px-4 py-2 font-medium">Invariant Rule</th>
+                  <th className="px-4 py-2 font-medium">Epoch</th>
+                  <th className="px-4 py-2 font-medium text-right">QED Proof SHA-256</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(zkInvariance?.proofs || []).map((pr) => (
+                  <tr key={pr.invariant_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-amber-300 font-bold">{pr.invariant_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">Epoch #{pr.epoch_id}</td>
+                    <td className="px-4 py-2 text-right text-emerald-300 truncate max-w-[160px]" title={pr.proof_hex}>
+                      {pr.proof_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

@@ -1252,6 +1252,54 @@ const PRESETS = [
     desc: 'Seals kernel-microcode-commit with 5-party PQC biometric hardware quorum.',
   },
   {
+    name: 'Planetary AGI Fabric (/agi-fabric-status)',
+    category: 'Phase 28',
+    method: 'GET',
+    path: '/agi-fabric-status?json=1',
+    headers: {},
+    desc: 'Inspects planetary AGI sovereign tensor fabric corridors and SHA-256 route digests.',
+  },
+  {
+    name: 'Dispatch AGI Tensor (/agi-fabric/dispatch)',
+    category: 'Phase 28',
+    method: 'GET',
+    path: '/agi-fabric/dispatch?region=eu-sovereign-core&tensor=90210',
+    headers: {},
+    desc: 'Dispatches tensor 90210 along verified eu-sovereign-core coherent boundary.',
+  },
+  {
+    name: 'Silicon Heal Status (/silicon-heal-status)',
+    category: 'Phase 28',
+    method: 'GET',
+    path: '/silicon-heal-status?json=1',
+    headers: {},
+    desc: 'Inspects self-healing photonic silicon spare lanes, eye margin (mV), and skew (fs).',
+  },
+  {
+    name: 'Recover Silicon Lane (/silicon-heal/recover)',
+    category: 'Phase 28',
+    method: 'GET',
+    path: '/silicon-heal/recover?die=1&lane=12',
+    headers: {},
+    desc: 'Spares die 1 lane 12 with femtosecond CDR lock and recovers eye margin.',
+  },
+  {
+    name: 'ZK Policy Invariance (/zk-invariance-status)',
+    category: 'Phase 28',
+    method: 'GET',
+    path: '/zk-invariance-status?json=1',
+    headers: {},
+    desc: 'Inspects continuous zero-knowledge formal policy invariance proof epochs.',
+  },
+  {
+    name: 'Prove Invariance (/zk-invariance/prove)',
+    category: 'Phase 28',
+    method: 'GET',
+    path: '/zk-invariance/prove?invariant=zero-cross-tenant-leak&epoch=2801',
+    headers: {},
+    desc: 'Emits a zero-drift SHA-256 invariance proof for zero-cross-tenant-leak.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1542,7 +1590,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 27)
+            SHE Production Engine Presets (Phases 1 - 28)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>
