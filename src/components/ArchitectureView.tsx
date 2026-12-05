@@ -275,7 +275,7 @@ export const ArchitectureView: React.FC = () => {
               <span>Zero-Copy sendfile</span>
             </div>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Lighttpd-style chunkqueue streaming headers via memory chunks and large static payloads via Linux <code className="text-slate-300 font-mono">sendfile(2)</code> straight from page cache.
+              SHE zero-copy chunkqueue streaming headers via memory chunks and large static payloads via Linux <code className="text-slate-300 font-mono">sendfile(2)</code> straight from page cache.
             </p>
           </div>
         </div>
@@ -344,7 +344,7 @@ export const ArchitectureView: React.FC = () => {
           </div>
 
           <div className="space-y-3 pt-3 border-t border-slate-800">
-            <h4 className="text-xs font-semibold text-emerald-400 uppercase tracking-wider">Lighttpd Design Principle</h4>
+            <h4 className="text-xs font-semibold text-emerald-400 uppercase tracking-wider">SHE Design Principle</h4>
             <p className="text-xs text-slate-400 leading-relaxed">{activeState.lighttpdConcept}</p>
           </div>
 

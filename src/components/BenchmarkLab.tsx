@@ -64,7 +64,7 @@ export const BenchmarkLab: React.FC = () => {
           <span aria-hidden="true">·</span>
           <span>Zero-Copy sendfile(2)</span>
         </div>
-        <h2 className="text-xl font-bold text-white tracking-tight">c-lighttpd Performance Testing Lab</h2>
+        <h2 className="text-xl font-bold text-white tracking-tight">SHE Performance Testing Lab</h2>
         <p className="text-xs text-slate-300 leading-relaxed max-w-3xl mt-1">
           Simulate concurrent HTTP client requests against the real, live compiled C web server running inside this
           environment. Benchmark measuring latency distribution, throughput (requests/sec), and zero-copy packet throughput.

@@ -13,6 +13,7 @@ import {
   Zap,
   Container,
   Layers,
+  Sparkles,
 } from 'lucide-react';
 
 interface MetricsSnapshot {
@@ -814,6 +815,64 @@ interface ZkInvarianceSnapshot {
   proofs: ZkInvarianceEntry[];
 }
 
+interface CryoSwitchBankEntry {
+  cryo_bank: number;
+  kelvin_mk: number;
+  bandwidth_gbps: number;
+  state: string;
+}
+
+interface CryoSwitchSnapshot {
+  module: string;
+  version: string;
+  controller_id: string;
+  switches_completed: number;
+  thermal_rejections: number;
+  last_bank: number;
+  last_kelvin_mk: number;
+  last_bw_gbps: number;
+  banks: CryoSwitchBankEntry[];
+}
+
+interface LagrangeRelayStationEntry {
+  station_id: string;
+  frame_id: number;
+  link_snr_db: number;
+  seal_hex: string;
+}
+
+interface LagrangeRelaySnapshot {
+  module: string;
+  version: string;
+  scheduler_id: string;
+  frames_relayed: number;
+  frames_rejected: number;
+  last_frame_id: number;
+  last_station_id: string;
+  last_seal_hex: string;
+  stations: LagrangeRelayStationEntry[];
+}
+
+interface CheriMteCapEntry {
+  region_tag: string;
+  base_addr: number;
+  cap_len: number;
+  cap_hex: string;
+}
+
+interface CheriMteSnapshot {
+  module: string;
+  version: string;
+  engine_id: string;
+  caps_sealed: number;
+  bounds_trapped: number;
+  last_base_addr: number;
+  last_cap_len: number;
+  last_region_tag: string;
+  last_cap_hex: string;
+  caps: CheriMteCapEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -905,6 +964,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [agiFabric, setAgiFabric] = useState<AgiFabricSnapshot | null>(null);
   const [siliconHeal, setSiliconHeal] = useState<SiliconHealSnapshot | null>(null);
   const [zkInvariance, setZkInvariance] = useState<ZkInvarianceSnapshot | null>(null);
+  const [cryoSwitch, setCryoSwitch] = useState<CryoSwitchSnapshot | null>(null);
+  const [lagrangeRelay, setLagrangeRelay] = useState<LagrangeRelaySnapshot | null>(null);
+  const [cheriMte, setCheriMte] = useState<CheriMteSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -915,7 +977,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -964,6 +1026,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<AgiFabricSnapshot>('/agi-fabric-status?json=1'),
         queryCEngine<SiliconHealSnapshot>('/silicon-heal-status?json=1'),
         queryCEngine<ZkInvarianceSnapshot>('/zk-invariance-status?json=1'),
+        queryCEngine<CryoSwitchSnapshot>('/cryo-switch-status?json=1'),
+        queryCEngine<LagrangeRelaySnapshot>('/lagrange-relay-status?json=1'),
+        queryCEngine<CheriMteSnapshot>('/cheri-mte-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1030,6 +1095,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (afRes.data) setAgiFabric(afRes.data);
       if (shlRes.data) setSiliconHeal(shlRes.data);
       if (zkiRes.data) setZkInvariance(zkiRes.data);
+      if (cryoRes.data) setCryoSwitch(cryoRes.data);
+      if (lagRes.data) setLagrangeRelay(lagRes.data);
+      if (cheriRes.data) setCheriMte(cheriRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1359,6 +1427,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase29 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [cryoRes, lagRes, cheriRes] = await Promise.all([
+        queryCEngine<{ cryo_bank: number; kelvin_mk: number; bandwidth_gbps: number }>('/cryo-switch/route?bank=1&kelvin_mk=350'),
+        queryCEngine<{ station_id: string; frame_id: number; seal_hex: string }>('/lagrange-relay/sync?station=l2-jwst-halo-01&frame=44096'),
+        queryCEngine<{ region_tag: string; base_addr: number; len: number; cap_hex: string }>('/cheri-mte/seal?region=rx-ring-zero-copy&base=1048576&len=65536'),
+      ]);
+      if (cryoRes.data && lagRes.data && cheriRes.data) {
+        setActionBanner(
+          `Cryo Bank#${cryoRes.data.cryo_bank} ${cryoRes.data.kelvin_mk}mK (${cryoRes.data.bandwidth_gbps} Gbps) · Lagrange ${lagRes.data.station_id} F#${lagRes.data.frame_id} (${lagRes.data.seal_hex.slice(0, 12)}…) · CHERI/MTE ${cheriRes.data.region_tag} (${cheriRes.data.cap_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -1571,6 +1658,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <ShieldCheck className="w-3.5 h-3.5" />
             <span>AGI Fabric · Heal · Invariance</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase29}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-cyan-950 bg-cyan-300 hover:bg-cyan-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Cryo · Lagrange · CHERI</span>
           </button>
 
           <button
@@ -3220,6 +3316,99 @@ export const TelemetryDashboard: React.FC = () => {
                     <td className="px-4 py-2 text-slate-200 tabular-nums">Epoch #{pr.epoch_id}</td>
                     <td className="px-4 py-2 text-right text-emerald-300 truncate max-w-[160px]" title={pr.proof_hex}>
                       {pr.proof_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 29 Telemetry Row: Cryo Switch & Lagrange Relay | CHERI/MTE Capability Tagging */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-cyan-400" />
+                <span>Cryo Optical Switch &amp; Lagrange Relay</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {cryoSwitch?.controller_id || 'SHE-CRYO-OPTICAL-SWITCH-V1'} · {lagrangeRelay?.scheduler_id || 'SHE-LAGRANGE-OPTICAL-RELAY-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-cyan-300 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">
+              {cryoSwitch?.switches_completed ?? 0} routes / {lagrangeRelay?.frames_relayed ?? 0} frames
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Cryo Margin</div>
+                <div className="text-cyan-300 font-bold tabular-nums">{cryoSwitch?.last_kelvin_mk ?? 0} mK</div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Optical BW</div>
+                <div className="text-emerald-300 font-bold tabular-nums">{cryoSwitch?.last_bw_gbps ?? 0} Gbps</div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Thermal Rejects</div>
+                <div className="text-amber-300 font-bold tabular-nums">{cryoSwitch?.thermal_rejections ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(lagrangeRelay?.stations || []).map((st) => (
+                <div
+                  key={st.station_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-cyan-300 font-semibold">{st.station_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    F#{st.frame_id} · {st.link_snr_db} dB
+                  </span>
+                  <span className="text-emerald-300 truncate max-w-[130px]" title={st.seal_hex}>
+                    {st.seal_hex.slice(0, 12)}…
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-sky-400" />
+                <span>CHERI/MTE Capability Tagging Engine</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {cheriMte?.engine_id || 'SHE-PQC-CHERI-MTE-V1'} · Trapped: {cheriMte?.bounds_trapped ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-sky-300 bg-sky-950/60 border border-sky-800/60 px-2 py-0.5 rounded">
+              {cheriMte?.caps_sealed ?? 0} caps sealed
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Region Tag</th>
+                  <th className="px-4 py-2">Base / Len</th>
+                  <th className="px-4 py-2 text-right">Capability Seal</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(cheriMte?.caps || []).map((cap) => (
+                  <tr key={cap.region_tag} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-sky-300 font-bold">{cap.region_tag}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      0x{cap.base_addr.toString(16)} / {formatBytes(cap.cap_len)}
+                    </td>
+                    <td className="px-4 py-2 text-right text-emerald-300 truncate max-w-[160px]" title={cap.cap_hex}>
+                      {cap.cap_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

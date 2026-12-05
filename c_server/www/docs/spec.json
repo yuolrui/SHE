@@ -1,7 +1,7 @@
 {
-  "project": "c-lighttpd",
+  "project": "SHE",
   "phase": 2,
-  "architecture": "Event-driven Lighttpd plugin pipeline",
+  "architecture": "Event-driven SHE plugin pipeline",
   "plugins": [
     "mod_status",
     "mod_indexfile",

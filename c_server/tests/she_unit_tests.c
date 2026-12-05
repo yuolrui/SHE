@@ -58,6 +58,9 @@
 #include "modules/mod_agi_fabric.h"
 #include "modules/mod_silicon_heal.h"
 #include "modules/mod_zk_invariance.h"
+#include "modules/mod_cryo_switch.h"
+#include "modules/mod_lagrange_relay.h"
+#include "modules/mod_cheri_mte.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -376,6 +379,18 @@ static void test_config_loader_and_plugins(void) {
     char zki_hex[65] = {0};
     SHE_TEST_ASSERT(she_zk_invariance_prove("zero-cross-tenant-leak", 2801ULL, zki_hex, sizeof(zki_hex)) == 0 && strlen(zki_hex) == 64, "ZK Invariance proves zero-cross-tenant-leak epoch 2801 with 64-hex proof");
     SHE_TEST_ASSERT(she_zk_invariance_prove("violate-bypass-rule", 0ULL, zki_hex, sizeof(zki_hex)) != 0, "chaos: ZK Invariance rejects violate/bypass rule or epoch=0");
+
+    uint64_t cryo_bw = 0ULL;
+    SHE_TEST_ASSERT(she_cryo_switch_route(1U, 350U, &cryo_bw) == 0 && cryo_bw >= 4800ULL, "Cryo Switch routes bank 1 at 350mK with >= 4800 Gbps");
+    SHE_TEST_ASSERT(she_cryo_switch_route(99U, 9999U, &cryo_bw) != 0, "chaos: Cryo Switch rejects out-of-range bank or super-threshold temperature");
+
+    char lr_seal[65] = {0};
+    SHE_TEST_ASSERT(she_lagrange_relay_sync("l2-jwst-halo-01", 44096ULL, lr_seal, sizeof(lr_seal)) == 0 && strlen(lr_seal) == 64, "Lagrange Relay syncs l2-jwst-halo-01 frame 44096 with 64-hex seal");
+    SHE_TEST_ASSERT(she_lagrange_relay_sync("rogue-jammed-beacon", 0ULL, lr_seal, sizeof(lr_seal)) != 0, "chaos: Lagrange Relay rejects rogue/jammed station or frame=0");
+
+    char cm_cap[65] = {0};
+    SHE_TEST_ASSERT(she_cheri_mte_seal_cap("rx-ring-zero-copy", 1048576ULL, 65536U, cm_cap, sizeof(cm_cap)) == 0 && strlen(cm_cap) == 64, "CHERI MTE seals rx-ring-zero-copy capability with 64-hex digest");
+    SHE_TEST_ASSERT(she_cheri_mte_seal_cap("overflow-uaf-ptr", 0ULL, 0U, cm_cap, sizeof(cm_cap)) != 0, "chaos: CHERI MTE traps overflow/UAF tag or zero base/len");
 }
 
 int main(void) {

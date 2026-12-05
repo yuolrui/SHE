@@ -236,7 +236,7 @@ app.post('/api/c-server/request', async (req, res) => {
     path: reqPath,
     method: method.toUpperCase(),
     headers: {
-      'User-Agent': 'c-lighttpd-workbench/1.0',
+      'User-Agent': 'she-workbench/1.0',
       ...headers,
     },
     timeout: 3000,
@@ -270,7 +270,7 @@ app.post('/api/c-server/request', async (req, res) => {
 
   clientReq.on('error', (err) => {
     res.status(502).json({
-      error: `Could not connect to c_lighttpd on port ${C_SERVER_PORT}: ${err.message}`,
+      error: `Could not connect to SHE engine on port ${C_SERVER_PORT}: ${err.message}`,
     });
   });
 
@@ -564,6 +564,12 @@ app.get('/api/c-server/files', (_req, res) => {
     { folder: 'modules', relPath: 'src/modules/mod_silicon_heal.c', name: 'mod_silicon_heal.c' },
     { folder: 'modules', relPath: 'src/modules/mod_zk_invariance.h', name: 'mod_zk_invariance.h' },
     { folder: 'modules', relPath: 'src/modules/mod_zk_invariance.c', name: 'mod_zk_invariance.c' },
+    { folder: 'modules', relPath: 'src/modules/mod_cryo_switch.h', name: 'mod_cryo_switch.h' },
+    { folder: 'modules', relPath: 'src/modules/mod_cryo_switch.c', name: 'mod_cryo_switch.c' },
+    { folder: 'modules', relPath: 'src/modules/mod_lagrange_relay.h', name: 'mod_lagrange_relay.h' },
+    { folder: 'modules', relPath: 'src/modules/mod_lagrange_relay.c', name: 'mod_lagrange_relay.c' },
+    { folder: 'modules', relPath: 'src/modules/mod_cheri_mte.h', name: 'mod_cheri_mte.h' },
+    { folder: 'modules', relPath: 'src/modules/mod_cheri_mte.c', name: 'mod_cheri_mte.c' },
     { folder: 'main', relPath: 'src/main.c', name: 'main.c' },
     { folder: 'tests', relPath: 'tests/she_unit_tests.c', name: 'she_unit_tests.c' },
     { folder: 'config', relPath: 'she.conf', name: 'she.conf' },
@@ -1218,6 +1224,27 @@ app.get('/api/c-server/plugins', (_req, res) => {
         version: '1.0',
         hooks: ['init', 'cleanup', 'handle_subrequest_start'],
         desc: 'Continuous Zero-Knowledge Formal Policy Invariance Prover (/zk-invariance-status, /zk-invariance/prove)',
+        active: true,
+      },
+      {
+        name: 'mod_cryo_switch',
+        version: '1.0',
+        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
+        desc: 'Sub-Kelvin Cryogenic Superconducting Optical Packet Switching Controller (/cryo-switch-status, /cryo-switch/route)',
+        active: true,
+      },
+      {
+        name: 'mod_lagrange_relay',
+        version: '1.0',
+        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
+        desc: 'Deep-Space Lagrange-Point Coherent DTN/HTTP Optical Relay Scheduler (/lagrange-relay-status, /lagrange-relay/sync)',
+        active: true,
+      },
+      {
+        name: 'mod_cheri_mte',
+        version: '1.0',
+        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
+        desc: 'Hardware-Enforced Post-Quantum CHERI/MTE Capability Memory Tagging Engine (/cheri-mte-status, /cheri-mte/seal)',
         active: true,
       },
     ],

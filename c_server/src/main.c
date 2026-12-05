@@ -111,7 +111,7 @@ int main(int argc, char *argv[]) {
     
     printf("=====================================================\n");
     printf("            SHE - Secure HTTP Engine v1.0             \n");
-    printf("       Lighttpd Architecture in Pure C (Linux epoll)  \n");
+    printf("      Event-Driven Architecture in Pure C (Linux epoll) \n");
     printf("=====================================================\n");
     printf(" Port:            %d\n", config.port);
     printf(" Bind Address:    %s\n", config.bind_ip);
@@ -130,7 +130,7 @@ int main(int argc, char *argv[]) {
     printf(" URL Rewrite:     Active (/old-docs => /docs/index.html, /legacy => 301)\n");
     printf(" Reverse Proxy:   Active (/proxy, Upstream X-Forwarded-* headers)\n");
     printf(" I/O Model:       Non-blocking epoll + Zero-copy sendfile\n");
-    printf(" State Machine:   Lighttpd 10-state non-blocking FSM\n");
+    printf(" State Machine:   SHE 10-state non-blocking FSM\n");
     printf("=====================================================\n");
     
     she_server_t *srv = she_server_init(&config);

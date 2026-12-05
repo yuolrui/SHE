@@ -83,6 +83,9 @@
 #include "modules/mod_agi_fabric.h"
 #include "modules/mod_silicon_heal.h"
 #include "modules/mod_zk_invariance.h"
+#include "modules/mod_cryo_switch.h"
+#include "modules/mod_lagrange_relay.h"
+#include "modules/mod_cheri_mte.h"
 #include "core/she_config.h"
 #include "security/she_security.h"
 #include <stdlib.h>
@@ -261,6 +264,9 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     she_plugins_register(srv, mod_agi_fabric_plugin_init());
     she_plugins_register(srv, mod_silicon_heal_plugin_init());
     she_plugins_register(srv, mod_zk_invariance_plugin_init());
+    she_plugins_register(srv, mod_cryo_switch_plugin_init());
+    she_plugins_register(srv, mod_lagrange_relay_plugin_init());
+    she_plugins_register(srv, mod_cheri_mte_plugin_init());
     she_plugins_register(srv, mod_proxy_plugin_init());
     she_plugins_register(srv, mod_deflate_plugin_init());
     she_plugins_register(srv, mod_status_plugin_init());

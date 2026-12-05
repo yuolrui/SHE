@@ -1,1 +1,1 @@
-console.log("c-lighttpd client script loaded successfully!");
+console.log("SHE client script loaded successfully!");

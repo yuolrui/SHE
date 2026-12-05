@@ -1300,6 +1300,54 @@ const PRESETS = [
     desc: 'Emits a zero-drift SHA-256 invariance proof for zero-cross-tenant-leak.',
   },
   {
+    name: 'Cryo Switch Status (/cryo-switch-status)',
+    category: 'Phase 29',
+    method: 'GET',
+    path: '/cryo-switch-status?json=1',
+    headers: {},
+    desc: 'Inspects Sub-Kelvin cryogenic superconducting optical switching banks and thermal margin.',
+  },
+  {
+    name: 'Route Cryo Bank (/cryo-switch/route)',
+    category: 'Phase 29',
+    method: 'GET',
+    path: '/cryo-switch/route?bank=1&kelvin_mk=350',
+    headers: {},
+    desc: 'Routes an optical packet wave across cryogenic bank 1 at 350 mK.',
+  },
+  {
+    name: 'Lagrange Relay (/lagrange-relay-status)',
+    category: 'Phase 29',
+    method: 'GET',
+    path: '/lagrange-relay-status?json=1',
+    headers: {},
+    desc: 'Inspects deep-space L1/L2/L4/L5/Halo coherent optical DTN/HTTP relay telemetry.',
+  },
+  {
+    name: 'Sync Lagrange (/lagrange-relay/sync)',
+    category: 'Phase 29',
+    method: 'GET',
+    path: '/lagrange-relay/sync?station=l2-jwst-halo-01&frame=44096',
+    headers: {},
+    desc: 'Synchronizes deep-space optical frame 44096 to l2-jwst-halo-01 with SHA-256 seal.',
+  },
+  {
+    name: 'CHERI/MTE Status (/cheri-mte-status)',
+    category: 'Phase 29',
+    method: 'GET',
+    path: '/cheri-mte-status?json=1',
+    headers: {},
+    desc: 'Inspects hardware-enforced post-quantum CHERI/MTE memory capability seals.',
+  },
+  {
+    name: 'Seal Capability (/cheri-mte/seal)',
+    category: 'Phase 29',
+    method: 'GET',
+    path: '/cheri-mte/seal?region=rx-ring-zero-copy&base=1048576&len=65536',
+    headers: {},
+    desc: 'Seals a bounded rx-ring-zero-copy capability descriptor with SHA-256 MTE tag.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1590,7 +1638,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 28)
+            SHE Production Engine Presets (Phases 1 - 29)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>
