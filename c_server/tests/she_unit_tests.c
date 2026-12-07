@@ -79,6 +79,9 @@
 #include "modules/mod_yang_mills.h"
 #include "modules/mod_casimir_switch.h"
 #include "modules/mod_topos_ledger.h"
+#include "modules/mod_string_net.h"
+#include "modules/mod_bekenstein_buf.h"
+#include "modules/mod_omega_prover.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -481,6 +484,18 @@ static void test_config_loader_and_plugins(void) {
     char tl_hex[65] = {0};
     SHE_TEST_ASSERT(she_topos_sheaf_glue("grothendieck-eu-01", 35001ULL, tl_hex, sizeof(tl_hex)) == 0 && strlen(tl_hex) == 64, "Topos Ledger glues grothendieck-eu-01 epoch 35001 with 64-hex digest");
     SHE_TEST_ASSERT(she_topos_sheaf_glue("fracture-inconsistent-site", 0ULL, tl_hex, sizeof(tl_hex)) != 0, "chaos: Topos Ledger blocks fracture/inconsistent site or epoch=0");
+
+    uint64_t sn_bps = 0ULL;
+    SHE_TEST_ASSERT(she_string_net_fuse("levin-wen-z2-01", 8U, &sn_bps) == 0 && sn_bps >= 4000000000000ULL, "String-Net fuses levin-wen-z2-01 rank 8 with >= 4 Tbps bandwidth");
+    SHE_TEST_ASSERT(she_string_net_fuse("sever-untangled-rogue", 1U, &sn_bps) != 0, "chaos: String-Net traps sever/untangled strand or rank < 2");
+
+    uint64_t bk_pkts = 0ULL;
+    SHE_TEST_ASSERT(she_bekenstein_absorb(1U, 4096U, &bk_pkts) == 0 && bk_pkts >= 1000000ULL, "Bekenstein Buffer retains >= 1M pkts on ring 1 at 4096 bits");
+    SHE_TEST_ASSERT(she_bekenstein_absorb(99U, 8U, &bk_pkts) != 0, "chaos: Bekenstein Buffer rejects out-of-range ring or sub-min entropy");
+
+    char om_hex[65] = {0};
+    SHE_TEST_ASSERT(she_omega_induct_prove("omega-fsm-induct", 36001ULL, om_hex, sizeof(om_hex)) == 0 && strlen(om_hex) == 64, "Omega Prover certifies omega-fsm-induct epoch 36001 with 64-hex cert");
+    SHE_TEST_ASSERT(she_omega_induct_prove("paradox-undecidable-axiom", 0ULL, om_hex, sizeof(om_hex)) != 0, "chaos: Omega Prover blocks paradox/undecidable axiom or epoch=0");
 }
 
 int main(void) {

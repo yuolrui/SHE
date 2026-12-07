@@ -1636,6 +1636,54 @@ const PRESETS = [
     desc: 'Glues grothendieck-eu-01 sheaf section epoch 35001 with SHA-256 certificate.',
   },
   {
+    name: 'String-Net (/string-net-status)',
+    category: 'Phase 36',
+    method: 'GET',
+    path: '/string-net-status?json=1',
+    headers: {},
+    desc: 'Inspects Levin-Wen non-perturbative string-net optical routing strands.',
+  },
+  {
+    name: 'Fuse String-Net (/string-net/fuse)',
+    category: 'Phase 36',
+    method: 'GET',
+    path: '/string-net/fuse?strand=levin-wen-z2-01&rank=8',
+    headers: {},
+    desc: 'Fuses levin-wen-z2-01 topological strand at fusion rank 8.',
+  },
+  {
+    name: 'Bekenstein Buf (/bekenstein-buf-status)',
+    category: 'Phase 36',
+    method: 'GET',
+    path: '/bekenstein-buf-status?json=1',
+    headers: {},
+    desc: 'Inspects Bekenstein-bound horizon zero-drop packet buffer rings.',
+  },
+  {
+    name: 'Absorb Horizon (/bekenstein-buf/absorb)',
+    category: 'Phase 36',
+    method: 'GET',
+    path: '/bekenstein-buf/absorb?ring=1&bits=4096',
+    headers: {},
+    desc: 'Absorbs burst entropy on horizon ring 1 within 4096-bit Bekenstein bound.',
+  },
+  {
+    name: 'Omega Prover (/omega-prover-status)',
+    category: 'Phase 36',
+    method: 'GET',
+    path: '/omega-prover-status?json=1',
+    headers: {},
+    desc: 'Inspects inductive Omega fixed-point self-verifying C11 dataplane axioms.',
+  },
+  {
+    name: 'Prove Omega (/omega-prover/prove)',
+    category: 'Phase 36',
+    method: 'GET',
+    path: '/omega-prover/prove?axiom=omega-fsm-induct&epoch=36001',
+    headers: {},
+    desc: 'Certifies omega-fsm-induct fixed point at ordinal epoch 36001.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1926,7 +1974,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 35)
+            SHE Production Engine Presets (Phases 1 - 36)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>

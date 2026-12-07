@@ -1215,6 +1215,63 @@ interface ToposLedgerSnapshot {
   sites: ToposSiteEntry[];
 }
 
+interface StringNetStrandEntry {
+  strand_id: string;
+  fusion_rank: number;
+  bandwidth_bps: number;
+  state: string;
+}
+
+interface StringNetSnapshot {
+  module: string;
+  version: string;
+  fabric_id: string;
+  fusions_completed: number;
+  braid_faults: number;
+  last_fusion_rank: number;
+  last_bps: number;
+  last_strand_id: string;
+  strands: StringNetStrandEntry[];
+}
+
+interface BekensteinRingEntry {
+  ring_id: number;
+  entropy_bits: number;
+  retained_pkts: number;
+  state: string;
+}
+
+interface BekensteinBufSnapshot {
+  module: string;
+  version: string;
+  buffer_id: string;
+  absorptions_total: number;
+  horizon_overflows: number;
+  last_ring_id: number;
+  last_entropy_bits: number;
+  last_retained_pkts: number;
+  rings: BekensteinRingEntry[];
+}
+
+interface OmegaAxiomEntry {
+  axiom_id: string;
+  ord_epoch: number;
+  fixed_depth: number;
+  cert_hex: string;
+}
+
+interface OmegaProverSnapshot {
+  module: string;
+  version: string;
+  prover_id: string;
+  proofs_fixed: number;
+  paradox_traps: number;
+  last_ord_epoch: number;
+  last_axiom_id: string;
+  last_cert_hex: string;
+  axioms: OmegaAxiomEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -1327,6 +1384,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [yangMills, setYangMills] = useState<YangMillsSnapshot | null>(null);
   const [casimirSwitch, setCasimirSwitch] = useState<CasimirSwitchSnapshot | null>(null);
   const [toposLedger, setToposLedger] = useState<ToposLedgerSnapshot | null>(null);
+  const [stringNet, setStringNet] = useState<StringNetSnapshot | null>(null);
+  const [bekensteinBuf, setBekensteinBuf] = useState<BekensteinBufSnapshot | null>(null);
+  const [omegaProver, setOmegaProver] = useState<OmegaProverSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1337,7 +1397,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes, snRes, bkRes, omRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1407,6 +1467,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<YangMillsSnapshot>('/yang-mills-status?json=1'),
         queryCEngine<CasimirSwitchSnapshot>('/casimir-switch-status?json=1'),
         queryCEngine<ToposLedgerSnapshot>('/topos-ledger-status?json=1'),
+        queryCEngine<StringNetSnapshot>('/string-net-status?json=1'),
+        queryCEngine<BekensteinBufSnapshot>('/bekenstein-buf-status?json=1'),
+        queryCEngine<OmegaProverSnapshot>('/omega-prover-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1494,6 +1557,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (ymRes.data) setYangMills(ymRes.data);
       if (casRes.data) setCasimirSwitch(casRes.data);
       if (topRes.data) setToposLedger(topRes.data);
+      if (snRes.data) setStringNet(snRes.data);
+      if (bkRes.data) setBekensteinBuf(bkRes.data);
+      if (omRes.data) setOmegaProver(omRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1956,6 +2022,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase36 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [snRes, bkRes, omRes] = await Promise.all([
+        queryCEngine<{ strand_id: string; fusion_rank: number; bandwidth_bps: number }>('/string-net/fuse?strand=levin-wen-z2-01&rank=8'),
+        queryCEngine<{ ring_id: number; entropy_bits: number; retained_pkts: number }>('/bekenstein-buf/absorb?ring=1&bits=4096'),
+        queryCEngine<{ axiom_id: string; ord_epoch: number; cert_hex: string }>('/omega-prover/prove?axiom=omega-fsm-induct&epoch=36001'),
+      ]);
+      if (snRes.data && bkRes.data && omRes.data) {
+        setActionBanner(
+          `String-Net ${snRes.data.strand_id} R=${snRes.data.fusion_rank} (${(snRes.data.bandwidth_bps / 1e12).toFixed(1)} Tbps) · Bekenstein Ring#${bkRes.data.ring_id} ${bkRes.data.entropy_bits}b (${(bkRes.data.retained_pkts / 1e6).toFixed(2)}M pkts) · Omega ${omRes.data.axiom_id} E#${omRes.data.ord_epoch} (${omRes.data.cert_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -2231,6 +2316,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>Yang-Mills · Casimir · Topos</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase36}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-cyan-950 bg-cyan-300 hover:bg-cyan-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>String-Net · Bekenstein · Omega</span>
           </button>
 
           <button
@@ -4529,6 +4623,101 @@ export const TelemetryDashboard: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-right text-teal-300 truncate max-w-[160px]" title={st.digest_hex}>
                       {st.digest_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 36 Telemetry Row: Levin-Wen String-Net & Bekenstein Buffer | Inductive Omega Prover */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-cyan-400" />
+                <span>Levin-Wen String-Net &amp; Bekenstein Buffer</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {stringNet?.fabric_id || 'SHE-STRING-NET-V1'} · {bekensteinBuf?.buffer_id || 'SHE-BEKENSTEIN-BUF-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-cyan-300 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">
+              {stringNet?.fusions_completed ?? 0} fused / {bekensteinBuf?.absorptions_total ?? 0} absorb
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">String-Net BW</div>
+                <div className="text-cyan-300 font-bold tabular-nums">
+                  {((stringNet?.last_bps ?? 0) / 1e12).toFixed(1)} Tbps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Horizon Pkts</div>
+                <div className="text-emerald-300 font-bold tabular-nums">
+                  {((bekensteinBuf?.last_retained_pkts ?? 0) / 1e6).toFixed(2)}M
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Braid Faults</div>
+                <div className="text-amber-300 font-bold tabular-nums">{stringNet?.braid_faults ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(stringNet?.strands || []).map((sn) => (
+                <div
+                  key={sn.strand_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-cyan-300 font-semibold">{sn.strand_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    R={sn.fusion_rank} · {(sn.bandwidth_bps / 1e12).toFixed(1)} Tbps
+                  </span>
+                  <span className="text-emerald-300 text-[11px]">{sn.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>Inductive Omega Fixed-Point Prover</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {omegaProver?.prover_id || 'SHE-OMEGA-INDUCT-V1'} · Paradox Traps: {omegaProver?.paradox_traps ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {omegaProver?.proofs_fixed ?? 0} fixed
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Omega Axiom ID</th>
+                  <th className="px-4 py-2">Ordinal / Depth</th>
+                  <th className="px-4 py-2 text-right">Fixed-Point Cert</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(omegaProver?.axioms || []).map((ax) => (
+                  <tr key={ax.axiom_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{ax.axiom_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      ω#{ax.ord_epoch} · d={ax.fixed_depth}
+                    </td>
+                    <td className="px-4 py-2 text-right text-cyan-300 truncate max-w-[160px]" title={ax.cert_hex}>
+                      {ax.cert_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}
