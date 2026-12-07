@@ -73,6 +73,9 @@
 #include "modules/mod_anyon_braid.h"
 #include "modules/mod_holographic_mirror.h"
 #include "modules/mod_lean_prover.h"
+#include "modules/mod_floquet_qec.h"
+#include "modules/mod_kramers_shaper.h"
+#include "modules/mod_hott_kernel.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -451,6 +454,18 @@ static void test_config_loader_and_plugins(void) {
     char lp_cert[65] = {0};
     SHE_TEST_ASSERT(she_lean_prover_check("cft-unitarity-inv", 33001ULL, lp_cert, sizeof(lp_cert)) == 0 && strlen(lp_cert) == 64, "Lean4 Prover certifies cft-unitarity-inv steps 33001 with 64-hex cert");
     SHE_TEST_ASSERT(she_lean_prover_check("unsound-sorry-admit", 0ULL, lp_cert, sizeof(lp_cert)) != 0, "chaos: Lean4 Prover rejects unsound/sorry theorem or steps=0");
+
+    uint32_t fq_thresh = 0U;
+    SHE_TEST_ASSERT(she_floquet_qec_stabilize("honeycomb-xyz-01", 34001U, &fq_thresh) == 0 && fq_thresh >= 9940U, "Floquet QEC stabilizes honeycomb-xyz-01 round 34001 with >= 9940 bps threshold");
+    SHE_TEST_ASSERT(she_floquet_qec_stabilize("corrupt-fault-lattice", 0U, &fq_thresh) != 0, "chaos: Floquet QEC traps corrupt/fault lattice or round=0");
+
+    uint64_t ks_bw = 0ULL;
+    SHE_TEST_ASSERT(she_kramers_shape_wave(1U, 1050U, &ks_bw) == 0 && ks_bw >= 12ULL, "Kramers Shaper shapes band 1 at n_milli=1050 with >= 12 THz bandwidth");
+    SHE_TEST_ASSERT(she_kramers_shape_wave(99U, 100U, &ks_bw) != 0, "chaos: Kramers Shaper rejects out-of-range band or acausal dispersion index");
+
+    char hk_hex[65] = {0};
+    SHE_TEST_ASSERT(she_hott_univalent_prove("univalent-http-fsm", 34001ULL, hk_hex, sizeof(hk_hex)) == 0 && strlen(hk_hex) == 64, "HoTT Kernel proves univalent-http-fsm transport 34001 with 64-hex equivalence");
+    SHE_TEST_ASSERT(she_hott_univalent_prove("incoherent-paradox-path", 0ULL, hk_hex, sizeof(hk_hex)) != 0, "chaos: HoTT Kernel blocks incoherent/paradox path or transport=0");
 }
 
 int main(void) {

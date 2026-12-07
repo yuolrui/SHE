@@ -1101,6 +1101,63 @@ interface LeanProverSnapshot {
   theorems: LeanTheoremEntry[];
 }
 
+interface FloquetLatticeEntry {
+  lattice_id: string;
+  round_id: number;
+  threshold_bps: number;
+  state: string;
+}
+
+interface FloquetQecSnapshot {
+  module: string;
+  version: string;
+  controller_id: string;
+  rounds_stabilized: number;
+  syndrome_traps: number;
+  last_round_id: number;
+  last_threshold_bps: number;
+  last_lattice_id: string;
+  lattices: FloquetLatticeEntry[];
+}
+
+interface KramersBandEntry {
+  band_id: number;
+  group_index_milli: number;
+  bw_thz: number;
+  state: string;
+}
+
+interface KramersShaperSnapshot {
+  module: string;
+  version: string;
+  shaper_id: string;
+  waves_shaped: number;
+  dispersion_faults: number;
+  last_band_id: number;
+  last_group_index_milli: number;
+  last_bw_thz: number;
+  bands: KramersBandEntry[];
+}
+
+interface HottPathEntry {
+  path_id: string;
+  transport_id: number;
+  universe_level: number;
+  equiv_hex: string;
+}
+
+interface HottKernelSnapshot {
+  module: string;
+  version: string;
+  prover_id: string;
+  paths_proved: number;
+  incoherent_blocked: number;
+  last_transport_id: number;
+  last_path_id: string;
+  last_equiv_hex: string;
+  paths: HottPathEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -1207,6 +1264,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [anyonBraid, setAnyonBraid] = useState<AnyonBraidSnapshot | null>(null);
   const [holoMirror, setHoloMirror] = useState<HolographicMirrorSnapshot | null>(null);
   const [leanProver, setLeanProver] = useState<LeanProverSnapshot | null>(null);
+  const [floquetQec, setFloquetQec] = useState<FloquetQecSnapshot | null>(null);
+  const [kramersShaper, setKramersShaper] = useState<KramersShaperSnapshot | null>(null);
+  const [hottKernel, setHottKernel] = useState<HottKernelSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1217,7 +1277,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1281,6 +1341,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<AnyonBraidSnapshot>('/anyon-braid-status?json=1'),
         queryCEngine<HolographicMirrorSnapshot>('/holographic-mirror-status?json=1'),
         queryCEngine<LeanProverSnapshot>('/lean-prover-status?json=1'),
+        queryCEngine<FloquetQecSnapshot>('/floquet-qec-status?json=1'),
+        queryCEngine<KramersShaperSnapshot>('/kramers-shaper-status?json=1'),
+        queryCEngine<HottKernelSnapshot>('/hott-kernel-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1362,6 +1425,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (abRes.data) setAnyonBraid(abRes.data);
       if (hmRes.data) setHoloMirror(hmRes.data);
       if (lpRes.data) setLeanProver(lpRes.data);
+      if (fqRes.data) setFloquetQec(fqRes.data);
+      if (ksRes.data) setKramersShaper(ksRes.data);
+      if (hkRes.data) setHottKernel(hkRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1786,6 +1852,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase34 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [fqRes, ksRes, hkRes] = await Promise.all([
+        queryCEngine<{ lattice_id: string; round_id: number; threshold_bps: number }>('/floquet-qec/stabilize?lattice=honeycomb-xyz-01&round=34001'),
+        queryCEngine<{ band_id: number; group_index_milli: number; bw_thz: number }>('/kramers-shaper/shape?band=1&n_milli=1050'),
+        queryCEngine<{ path_id: string; transport_id: number; equiv_hex: string }>('/hott-kernel/prove?path=univalent-http-fsm&transport=34001'),
+      ]);
+      if (fqRes.data && ksRes.data && hkRes.data) {
+        setActionBanner(
+          `Floquet ${fqRes.data.lattice_id} R#${fqRes.data.round_id} (${(fqRes.data.threshold_bps / 100).toFixed(2)}%) · Kramers B#${ksRes.data.band_id} n=${(ksRes.data.group_index_milli / 1000).toFixed(3)} (${ksRes.data.bw_thz} THz) · HoTT ${hkRes.data.path_id} T#${hkRes.data.transport_id} (${hkRes.data.equiv_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -2043,6 +2128,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <ShieldCheck className="w-3.5 h-3.5" />
             <span>Anyon · Holo · Lean4</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase34}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-fuchsia-950 bg-fuchsia-300 hover:bg-fuchsia-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Floquet · Kramers · HoTT</span>
           </button>
 
           <button
@@ -4157,6 +4251,99 @@ export const TelemetryDashboard: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-right text-cyan-300 truncate max-w-[160px]" title={th.cert_hex}>
                       {th.cert_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 34 Telemetry Row: Floquet QEC & Kramers Shaper | HoTT Univalent Equivalence Prover */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-fuchsia-400" />
+                <span>Floquet Honeycomb QEC &amp; Kramers Shaper</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {floquetQec?.controller_id || 'SHE-FLOQUET-QEC-V1'} · {kramersShaper?.shaper_id || 'SHE-KRAMERS-OPT-SHAPER-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-fuchsia-300 bg-fuchsia-950/60 border border-fuchsia-800/60 px-2 py-0.5 rounded">
+              {floquetQec?.rounds_stabilized ?? 0} rounds / {kramersShaper?.waves_shaped ?? 0} waves
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">QEC Threshold</div>
+                <div className="text-fuchsia-300 font-bold tabular-nums">
+                  {((floquetQec?.last_threshold_bps ?? 0) / 100).toFixed(2)}%
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Shaped Band BW</div>
+                <div className="text-emerald-300 font-bold tabular-nums">{kramersShaper?.last_bw_thz ?? 0} THz</div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Syndrome Traps</div>
+                <div className="text-amber-300 font-bold tabular-nums">{floquetQec?.syndrome_traps ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(floquetQec?.lattices || []).map((lt) => (
+                <div
+                  key={lt.lattice_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-fuchsia-300 font-semibold">{lt.lattice_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    R#{lt.round_id} · {(lt.threshold_bps / 100).toFixed(2)}%
+                  </span>
+                  <span className="text-emerald-300 text-[11px]">{lt.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>HoTT Univalent Equivalence Kernel</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {hottKernel?.prover_id || 'SHE-HOTT-UNIVALENT-V1'} · Incoherent Blocked: {hottKernel?.incoherent_blocked ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {hottKernel?.paths_proved ?? 0} proved
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">HoTT Path ID</th>
+                  <th className="px-4 py-2">Transport / Type U</th>
+                  <th className="px-4 py-2 text-right">Univalence Seal</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(hottKernel?.paths || []).map((hp) => (
+                  <tr key={hp.path_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{hp.path_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      T#{hp.transport_id} · U_{hp.universe_level}
+                    </td>
+                    <td className="px-4 py-2 text-right text-fuchsia-300 truncate max-w-[160px]" title={hp.equiv_hex}>
+                      {hp.equiv_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

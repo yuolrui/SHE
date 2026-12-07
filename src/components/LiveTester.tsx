@@ -1540,6 +1540,54 @@ const PRESETS = [
     desc: 'Verifies cft-unitarity-inv proof step 33001 with SHA-256 Lean4 certificate.',
   },
   {
+    name: 'Floquet QEC (/floquet-qec-status)',
+    category: 'Phase 34',
+    method: 'GET',
+    path: '/floquet-qec-status?json=1',
+    headers: {},
+    desc: 'Inspects Floquet honeycomb QEC stabilizer rounds and error thresholds.',
+  },
+  {
+    name: 'Stabilize Floquet (/floquet-qec/stabilize)',
+    category: 'Phase 34',
+    method: 'GET',
+    path: '/floquet-qec/stabilize?lattice=honeycomb-xyz-01&round=34001',
+    headers: {},
+    desc: 'Stabilizes honeycomb-xyz-01 Floquet QEC lattice round 34001.',
+  },
+  {
+    name: 'Kramers Shaper (/kramers-shaper-status)',
+    category: 'Phase 34',
+    method: 'GET',
+    path: '/kramers-shaper-status?json=1',
+    headers: {},
+    desc: 'Inspects Kramers-Kronig causal optical dispersion shaper bands.',
+  },
+  {
+    name: 'Shape Kramers (/kramers-shaper/shape)',
+    category: 'Phase 34',
+    method: 'GET',
+    path: '/kramers-shaper/shape?band=1&n_milli=1050',
+    headers: {},
+    desc: 'Shapes causal optical dispersion wave on band 1 at group index 1.050.',
+  },
+  {
+    name: 'HoTT Kernel (/hott-kernel-status)',
+    category: 'Phase 34',
+    method: 'GET',
+    path: '/hott-kernel-status?json=1',
+    headers: {},
+    desc: 'Inspects Homotopy Type Theory univalent HTTP state equivalence proofs.',
+  },
+  {
+    name: 'Prove HoTT (/hott-kernel/prove)',
+    category: 'Phase 34',
+    method: 'GET',
+    path: '/hott-kernel/prove?path=univalent-http-fsm&transport=34001',
+    headers: {},
+    desc: 'Proves univalent transport equivalence for univalent-http-fsm step 34001.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1830,7 +1878,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 33)
+            SHE Production Engine Presets (Phases 1 - 34)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>
