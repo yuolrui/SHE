@@ -1158,6 +1158,63 @@ interface HottKernelSnapshot {
   paths: HottPathEntry[];
 }
 
+interface YangMillsFluxEntry {
+  flux_id: string;
+  gauge_rank: number;
+  bw_gbps: number;
+  state: string;
+}
+
+interface YangMillsSnapshot {
+  module: string;
+  version: string;
+  router_id: string;
+  flux_confined: number;
+  gauge_violations: number;
+  last_gauge_rank: number;
+  last_bw_gbps: number;
+  last_flux_id: string;
+  fluxes: YangMillsFluxEntry[];
+}
+
+interface CasimirCavityEntry {
+  cavity_id: number;
+  gap_nm: number;
+  switch_ps: number;
+  state: string;
+}
+
+interface CasimirSwitchSnapshot {
+  module: string;
+  version: string;
+  switch_id: string;
+  actuations_total: number;
+  vacuum_faults: number;
+  last_cavity_id: number;
+  last_gap_nm: number;
+  last_switch_ps: number;
+  cavities: CasimirCavityEntry[];
+}
+
+interface ToposSiteEntry {
+  site_id: string;
+  cohomology_epoch: number;
+  sheaf_sections: number;
+  digest_hex: string;
+}
+
+interface ToposLedgerSnapshot {
+  module: string;
+  version: string;
+  consensus_id: string;
+  sheaves_glued: number;
+  obstruction_traps: number;
+  last_epoch: number;
+  last_site_id: string;
+  last_digest_hex: string;
+  sites: ToposSiteEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -1267,6 +1324,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [floquetQec, setFloquetQec] = useState<FloquetQecSnapshot | null>(null);
   const [kramersShaper, setKramersShaper] = useState<KramersShaperSnapshot | null>(null);
   const [hottKernel, setHottKernel] = useState<HottKernelSnapshot | null>(null);
+  const [yangMills, setYangMills] = useState<YangMillsSnapshot | null>(null);
+  const [casimirSwitch, setCasimirSwitch] = useState<CasimirSwitchSnapshot | null>(null);
+  const [toposLedger, setToposLedger] = useState<ToposLedgerSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1277,7 +1337,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1344,6 +1404,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<FloquetQecSnapshot>('/floquet-qec-status?json=1'),
         queryCEngine<KramersShaperSnapshot>('/kramers-shaper-status?json=1'),
         queryCEngine<HottKernelSnapshot>('/hott-kernel-status?json=1'),
+        queryCEngine<YangMillsSnapshot>('/yang-mills-status?json=1'),
+        queryCEngine<CasimirSwitchSnapshot>('/casimir-switch-status?json=1'),
+        queryCEngine<ToposLedgerSnapshot>('/topos-ledger-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1428,6 +1491,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (fqRes.data) setFloquetQec(fqRes.data);
       if (ksRes.data) setKramersShaper(ksRes.data);
       if (hkRes.data) setHottKernel(hkRes.data);
+      if (ymRes.data) setYangMills(ymRes.data);
+      if (casRes.data) setCasimirSwitch(casRes.data);
+      if (topRes.data) setToposLedger(topRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1871,6 +1937,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase35 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [ymRes, casRes, topRes] = await Promise.all([
+        queryCEngine<{ flux_id: string; gauge_rank: number; bw_gbps: number }>('/yang-mills/confine?flux=su3-flux-tube-01&rank=3'),
+        queryCEngine<{ cavity_id: number; gap_nm: number; switch_ps: number }>('/casimir-switch/actuate?cavity=1&gap_nm=25'),
+        queryCEngine<{ site_id: string; cohomology_epoch: number; digest_hex: string }>('/topos-ledger/glue?site=grothendieck-eu-01&epoch=35001'),
+      ]);
+      if (ymRes.data && casRes.data && topRes.data) {
+        setActionBanner(
+          `Yang-Mills ${ymRes.data.flux_id} SU(${ymRes.data.gauge_rank}) (${ymRes.data.bw_gbps} Gbps) · Casimir C#${casRes.data.cavity_id} ${casRes.data.gap_nm}nm (${casRes.data.switch_ps}ps) · Topos ${topRes.data.site_id} E#${topRes.data.cohomology_epoch} (${topRes.data.digest_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -2137,6 +2222,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>Floquet · Kramers · HoTT</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase35}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-950 bg-teal-300 hover:bg-teal-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Yang-Mills · Casimir · Topos</span>
           </button>
 
           <button
@@ -4344,6 +4438,97 @@ export const TelemetryDashboard: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-right text-fuchsia-300 truncate max-w-[160px]" title={hp.equiv_hex}>
                       {hp.equiv_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 35 Telemetry Row: Yang-Mills Flux-Tube & Casimir Switch | Grothendieck Topos Sheaf Consensus */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-teal-400" />
+                <span>Yang-Mills Flux-Tube &amp; Casimir Cavity Switch</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {yangMills?.router_id || 'SHE-YANG-MILLS-ROUTER-V1'} · {casimirSwitch?.switch_id || 'SHE-CASIMIR-CAVITY-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-teal-300 bg-teal-950/60 border border-teal-800/60 px-2 py-0.5 rounded">
+              {yangMills?.flux_confined ?? 0} confined / {casimirSwitch?.actuations_total ?? 0} switch
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">SU(N) Flux BW</div>
+                <div className="text-teal-300 font-bold tabular-nums">{yangMills?.last_bw_gbps ?? 0} Gbps</div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Casimir Switch</div>
+                <div className="text-emerald-300 font-bold tabular-nums">{casimirSwitch?.last_switch_ps ?? 0} ps</div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Gauge Traps</div>
+                <div className="text-amber-300 font-bold tabular-nums">{yangMills?.gauge_violations ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(yangMills?.fluxes || []).map((fx) => (
+                <div
+                  key={fx.flux_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-teal-300 font-semibold">{fx.flux_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    SU({fx.gauge_rank}) · {fx.bw_gbps} Gbps
+                  </span>
+                  <span className="text-emerald-300 text-[11px]">{fx.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>Grothendieck Topos Sheaf Consensus</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {toposLedger?.consensus_id || 'SHE-TOPOS-SHEAF-V1'} · Obstructions Blocked: {toposLedger?.obstruction_traps ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {toposLedger?.sheaves_glued ?? 0} glued
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Topos Site ID</th>
+                  <th className="px-4 py-2">Epoch / Sections</th>
+                  <th className="px-4 py-2 text-right">Sheaf Digest</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(toposLedger?.sites || []).map((st) => (
+                  <tr key={st.site_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{st.site_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      E#{st.cohomology_epoch} · H^{st.sheaf_sections}
+                    </td>
+                    <td className="px-4 py-2 text-right text-teal-300 truncate max-w-[160px]" title={st.digest_hex}>
+                      {st.digest_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

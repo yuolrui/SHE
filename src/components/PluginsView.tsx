@@ -74,11 +74,11 @@ export const PluginsView: React.FC = () => {
       {/* Intro Header */}
       <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-6">
         <div className="flex items-center gap-2 text-xs text-slate-400 font-mono mb-2">
-          <span className="text-emerald-400 font-bold">SHE: Phase 34 Active</span>
+          <span className="text-emerald-400 font-bold">SHE: Phase 35 Active</span>
           <span aria-hidden="true">·</span>
           <span>Modular she_plugin_t Subsystem</span>
           <span aria-hidden="true">·</span>
-          <span>101 Active Modular Plugins</span>
+          <span>104 Active Modular Plugins</span>
         </div>
         <h2 className="text-xl font-bold text-white tracking-tight">
           SHE Modular Pipeline & Configuration Workbench
@@ -86,7 +86,9 @@ export const PluginsView: React.FC = () => {
         <p className="text-xs text-slate-300 leading-relaxed max-w-3xl mt-1">
           SHE&apos;s modular architecture decouples high-level HTTP features into isolated plugins that hook into URI cleaning,
           subrequest evaluation, and response finalization. Built-in modules include <code className="text-emerald-300">she_security</code>,{' '}
-          <code className="text-emerald-300">mod_floquet_qec</code>, <code className="text-emerald-300">mod_kramers_shaper</code>,{' '}
+          <code className="text-emerald-300">mod_yang_mills</code>, <code className="text-emerald-300">mod_casimir_switch</code>,{' '}
+          <code className="text-emerald-300">mod_topos_ledger</code>, <code className="text-emerald-300">mod_floquet_qec</code>,{' '}
+          <code className="text-emerald-300">mod_kramers_shaper</code>,{' '}
           <code className="text-emerald-300">mod_hott_kernel</code>, <code className="text-emerald-300">mod_anyon_braid</code>,{' '}
           <code className="text-emerald-300">mod_holographic_mirror</code>, <code className="text-emerald-300">mod_lean_prover</code>,{' '}
           <code className="text-emerald-300">mod_pulsar_clock</code>,{' '}

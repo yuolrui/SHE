@@ -101,6 +101,9 @@
 #include "modules/mod_floquet_qec.h"
 #include "modules/mod_kramers_shaper.h"
 #include "modules/mod_hott_kernel.h"
+#include "modules/mod_yang_mills.h"
+#include "modules/mod_casimir_switch.h"
+#include "modules/mod_topos_ledger.h"
 #include "core/she_config.h"
 #include "security/she_security.h"
 #include <stdlib.h>
@@ -297,6 +300,9 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     she_plugins_register(srv, mod_floquet_qec_plugin_init());
     she_plugins_register(srv, mod_kramers_shaper_plugin_init());
     she_plugins_register(srv, mod_hott_kernel_plugin_init());
+    she_plugins_register(srv, mod_yang_mills_plugin_init());
+    she_plugins_register(srv, mod_casimir_switch_plugin_init());
+    she_plugins_register(srv, mod_topos_ledger_plugin_init());
     she_plugins_register(srv, mod_proxy_plugin_init());
     she_plugins_register(srv, mod_deflate_plugin_init());
     she_plugins_register(srv, mod_status_plugin_init());

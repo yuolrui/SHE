@@ -1588,6 +1588,54 @@ const PRESETS = [
     desc: 'Proves univalent transport equivalence for univalent-http-fsm step 34001.',
   },
   {
+    name: 'Yang-Mills (/yang-mills-status)',
+    category: 'Phase 35',
+    method: 'GET',
+    path: '/yang-mills-status?json=1',
+    headers: {},
+    desc: 'Inspects Yang-Mills non-Abelian gauge-invariant multipath flux-tube flows.',
+  },
+  {
+    name: 'Confine Flux (/yang-mills/confine)',
+    category: 'Phase 35',
+    method: 'GET',
+    path: '/yang-mills/confine?flux=su3-flux-tube-01&rank=3',
+    headers: {},
+    desc: 'Confines su3-flux-tube-01 on SU(3) gauge rank 3 delivering multi-Tbps bandwidth.',
+  },
+  {
+    name: 'Casimir Switch (/casimir-switch-status)',
+    category: 'Phase 35',
+    method: 'GET',
+    path: '/casimir-switch-status?json=1',
+    headers: {},
+    desc: 'Inspects Casimir-vacuum repulsive nanophotonic cavity switching latencies.',
+  },
+  {
+    name: 'Actuate Cavity (/casimir-switch/actuate)',
+    category: 'Phase 35',
+    method: 'GET',
+    path: '/casimir-switch/actuate?cavity=1&gap_nm=25',
+    headers: {},
+    desc: 'Actuates Casimir-vacuum optical cavity 1 at 25nm gap in sub-100ps.',
+  },
+  {
+    name: 'Topos Ledger (/topos-ledger-status)',
+    category: 'Phase 35',
+    method: 'GET',
+    path: '/topos-ledger-status?json=1',
+    headers: {},
+    desc: 'Inspects Grothendieck Topos sheaf-cohomological consensus sites.',
+  },
+  {
+    name: 'Glue Sheaf (/topos-ledger/glue)',
+    category: 'Phase 35',
+    method: 'GET',
+    path: '/topos-ledger/glue?site=grothendieck-eu-01&epoch=35001',
+    headers: {},
+    desc: 'Glues grothendieck-eu-01 sheaf section epoch 35001 with SHA-256 certificate.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1878,7 +1926,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 34)
+            SHE Production Engine Presets (Phases 1 - 35)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>

@@ -76,6 +76,9 @@
 #include "modules/mod_floquet_qec.h"
 #include "modules/mod_kramers_shaper.h"
 #include "modules/mod_hott_kernel.h"
+#include "modules/mod_yang_mills.h"
+#include "modules/mod_casimir_switch.h"
+#include "modules/mod_topos_ledger.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -466,6 +469,18 @@ static void test_config_loader_and_plugins(void) {
     char hk_hex[65] = {0};
     SHE_TEST_ASSERT(she_hott_univalent_prove("univalent-http-fsm", 34001ULL, hk_hex, sizeof(hk_hex)) == 0 && strlen(hk_hex) == 64, "HoTT Kernel proves univalent-http-fsm transport 34001 with 64-hex equivalence");
     SHE_TEST_ASSERT(she_hott_univalent_prove("incoherent-paradox-path", 0ULL, hk_hex, sizeof(hk_hex)) != 0, "chaos: HoTT Kernel blocks incoherent/paradox path or transport=0");
+
+    uint64_t ym_bw = 0ULL;
+    SHE_TEST_ASSERT(she_yang_mills_confine("su3-flux-tube-01", 3U, &ym_bw) == 0 && ym_bw >= 2400ULL, "Yang-Mills confines su3-flux-tube-01 rank 3 with >= 2400 Gbps");
+    SHE_TEST_ASSERT(she_yang_mills_confine("unconfined-leak-flux", 1U, &ym_bw) != 0, "chaos: Yang-Mills traps unconfined/leak flux or rank < 2");
+
+    uint64_t cs_ps = 0ULL;
+    SHE_TEST_ASSERT(she_casimir_actuate_cavity(1U, 25U, &cs_ps) == 0 && cs_ps > 0ULL && cs_ps < 100ULL, "Casimir Switch actuates cavity 1 at 25nm in sub-100ps");
+    SHE_TEST_ASSERT(she_casimir_actuate_cavity(99U, 999U, &cs_ps) != 0, "chaos: Casimir Switch rejects out-of-range cavity or gap");
+
+    char tl_hex[65] = {0};
+    SHE_TEST_ASSERT(she_topos_sheaf_glue("grothendieck-eu-01", 35001ULL, tl_hex, sizeof(tl_hex)) == 0 && strlen(tl_hex) == 64, "Topos Ledger glues grothendieck-eu-01 epoch 35001 with 64-hex digest");
+    SHE_TEST_ASSERT(she_topos_sheaf_glue("fracture-inconsistent-site", 0ULL, tl_hex, sizeof(tl_hex)) != 0, "chaos: Topos Ledger blocks fracture/inconsistent site or epoch=0");
 }
 
 int main(void) {
