@@ -95,6 +95,9 @@
 #include "modules/mod_pulsar_clock.h"
 #include "modules/mod_vacuum_tdm.h"
 #include "modules/mod_causal_cone.h"
+#include "modules/mod_anyon_braid.h"
+#include "modules/mod_holographic_mirror.h"
+#include "modules/mod_lean_prover.h"
 #include "core/she_config.h"
 #include "security/she_security.h"
 #include <stdlib.h>
@@ -285,6 +288,9 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     she_plugins_register(srv, mod_pulsar_clock_plugin_init());
     she_plugins_register(srv, mod_vacuum_tdm_plugin_init());
     she_plugins_register(srv, mod_causal_cone_plugin_init());
+    she_plugins_register(srv, mod_anyon_braid_plugin_init());
+    she_plugins_register(srv, mod_holographic_mirror_plugin_init());
+    she_plugins_register(srv, mod_lean_prover_plugin_init());
     she_plugins_register(srv, mod_proxy_plugin_init());
     she_plugins_register(srv, mod_deflate_plugin_init());
     she_plugins_register(srv, mod_status_plugin_init());

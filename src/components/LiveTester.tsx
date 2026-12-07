@@ -1492,6 +1492,54 @@ const PRESETS = [
     desc: 'Seals lorentz-eu-01 causal sequence 32001 with SHA-256 light-cone digest.',
   },
   {
+    name: 'Anyon Braid (/anyon-braid-status)',
+    category: 'Phase 33',
+    method: 'GET',
+    path: '/anyon-braid-status?json=1',
+    headers: {},
+    desc: 'Inspects Fibonacci anyon topological braiding unitary seals and charges.',
+  },
+  {
+    name: 'Seal Anyon Braid (/anyon-braid/seal)',
+    category: 'Phase 33',
+    method: 'GET',
+    path: '/anyon-braid/seal?braid=fib-tau-lattice-01&charge=8',
+    headers: {},
+    desc: 'Seals fib-tau-lattice-01 topological charge 8 unitary braid handoff.',
+  },
+  {
+    name: 'Holo Mirror (/holographic-mirror-status)',
+    category: 'Phase 33',
+    method: 'GET',
+    path: '/holographic-mirror-status?json=1',
+    headers: {},
+    desc: 'Inspects zero-entropy holographic bulk-boundary AdS/CFT HTTP mirrors.',
+  },
+  {
+    name: 'Sync Holo Mirror (/holographic-mirror/sync)',
+    category: 'Phase 33',
+    method: 'GET',
+    path: '/holographic-mirror/sync?boundary=ads-cft-eu-01&bits=4096',
+    headers: {},
+    desc: 'Mirrors 4096 boundary bits on ads-cft-eu-01 to exact bulk address.',
+  },
+  {
+    name: 'Lean4 Prover (/lean-prover-status)',
+    category: 'Phase 33',
+    method: 'GET',
+    path: '/lean-prover-status?json=1',
+    headers: {},
+    desc: 'Inspects continuous SMT/Lean4 formal certificates across multi-parsec relays.',
+  },
+  {
+    name: 'Check Lean4 (/lean-prover/check)',
+    category: 'Phase 33',
+    method: 'GET',
+    path: '/lean-prover/check?theorem=cft-unitarity-inv&steps=33001',
+    headers: {},
+    desc: 'Verifies cft-unitarity-inv proof step 33001 with SHA-256 Lean4 certificate.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1782,7 +1830,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 32)
+            SHE Production Engine Presets (Phases 1 - 33)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>

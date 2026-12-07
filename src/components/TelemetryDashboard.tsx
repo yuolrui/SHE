@@ -1044,6 +1044,63 @@ interface CausalConeSnapshot {
   epochs: CausalConeEpochEntry[];
 }
 
+interface AnyonBraidEntry {
+  braid_id: string;
+  topological_charge: number;
+  braid_depth: number;
+  unitary_hex: string;
+}
+
+interface AnyonBraidSnapshot {
+  module: string;
+  version: string;
+  braider_id: string;
+  braids_sealed: number;
+  decoherence_traps: number;
+  last_charge: number;
+  last_braid_id: string;
+  last_unitary_hex: string;
+  braids: AnyonBraidEntry[];
+}
+
+interface HolographicBoundaryEntry {
+  boundary_id: string;
+  entropy_bits: number;
+  bulk_addr: string;
+  state: string;
+}
+
+interface HolographicMirrorSnapshot {
+  module: string;
+  version: string;
+  controller_id: string;
+  mirrors_synced: number;
+  entropy_violations: number;
+  last_entropy_bits: number;
+  last_bulk_addr: string;
+  last_boundary_id: string;
+  boundaries: HolographicBoundaryEntry[];
+}
+
+interface LeanTheoremEntry {
+  theorem_id: string;
+  proof_steps: number;
+  axioms_used: number;
+  cert_hex: string;
+}
+
+interface LeanProverSnapshot {
+  module: string;
+  version: string;
+  prover_id: string;
+  theorems_proved: number;
+  unsound_blocked: number;
+  last_proof_steps: number;
+  last_theorem_id: string;
+  last_cert_hex: string;
+  theorems: LeanTheoremEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -1147,6 +1204,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [pulsarClock, setPulsarClock] = useState<PulsarClockSnapshot | null>(null);
   const [vacuumTdm, setVacuumTdm] = useState<VacuumTdmSnapshot | null>(null);
   const [causalCone, setCausalCone] = useState<CausalConeSnapshot | null>(null);
+  const [anyonBraid, setAnyonBraid] = useState<AnyonBraidSnapshot | null>(null);
+  const [holoMirror, setHoloMirror] = useState<HolographicMirrorSnapshot | null>(null);
+  const [leanProver, setLeanProver] = useState<LeanProverSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1157,7 +1217,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1218,6 +1278,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<PulsarClockSnapshot>('/pulsar-clock-status?json=1'),
         queryCEngine<VacuumTdmSnapshot>('/vacuum-tdm-status?json=1'),
         queryCEngine<CausalConeSnapshot>('/causal-cone-status?json=1'),
+        queryCEngine<AnyonBraidSnapshot>('/anyon-braid-status?json=1'),
+        queryCEngine<HolographicMirrorSnapshot>('/holographic-mirror-status?json=1'),
+        queryCEngine<LeanProverSnapshot>('/lean-prover-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1296,6 +1359,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (psrRes.data) setPulsarClock(psrRes.data);
       if (vtdmRes.data) setVacuumTdm(vtdmRes.data);
       if (ccRes.data) setCausalCone(ccRes.data);
+      if (abRes.data) setAnyonBraid(abRes.data);
+      if (hmRes.data) setHoloMirror(hmRes.data);
+      if (lpRes.data) setLeanProver(lpRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1701,6 +1767,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase33 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [abRes, hmRes, lpRes] = await Promise.all([
+        queryCEngine<{ braid_id: string; topological_charge: number; unitary_hex: string }>('/anyon-braid/seal?braid=fib-tau-lattice-01&charge=8'),
+        queryCEngine<{ boundary_id: string; entropy_bits: number; bulk_addr: string }>('/holographic-mirror/sync?boundary=ads-cft-eu-01&bits=4096'),
+        queryCEngine<{ theorem_id: string; proof_steps: number; cert_hex: string }>('/lean-prover/check?theorem=cft-unitarity-inv&steps=33001'),
+      ]);
+      if (abRes.data && hmRes.data && lpRes.data) {
+        setActionBanner(
+          `Anyon ${abRes.data.braid_id} q=${abRes.data.topological_charge} (${abRes.data.unitary_hex.slice(0, 12)}…) · Holo ${hmRes.data.boundary_id} (${hmRes.data.bulk_addr}) · Lean4 ${lpRes.data.theorem_id} #${lpRes.data.proof_steps} (${lpRes.data.cert_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -1949,6 +2034,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>Pulsar · Vacuum · Causal</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase33}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-cyan-950 bg-cyan-300 hover:bg-cyan-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>Anyon · Holo · Lean4</span>
           </button>
 
           <button
@@ -3972,6 +4066,97 @@ export const TelemetryDashboard: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-right text-emerald-300 truncate max-w-[160px]" title={ep.seal_hex}>
                       {ep.seal_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 33 Telemetry Row: Anyon Braid & Holographic Mirror | Continuous Lean4/SMT Theorem Prover */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Layers className="w-4 h-4 text-cyan-400" />
+                <span>Anyon Topological Braid &amp; Holographic Mirror</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {anyonBraid?.braider_id || 'SHE-ANYON-BRAID-V1'} · {holoMirror?.controller_id || 'SHE-HOLO-BULK-MIRROR-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-cyan-300 bg-cyan-950/60 border border-cyan-800/60 px-2 py-0.5 rounded">
+              {anyonBraid?.braids_sealed ?? 0} braids / {holoMirror?.mirrors_synced ?? 0} duals
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Topo Charge</div>
+                <div className="text-cyan-300 font-bold tabular-nums">q={anyonBraid?.last_charge ?? 0}</div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Bulk Addr</div>
+                <div className="text-emerald-300 font-bold tabular-nums">{holoMirror?.last_bulk_addr || '0x90100000'}</div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Decohere Traps</div>
+                <div className="text-amber-300 font-bold tabular-nums">{anyonBraid?.decoherence_traps ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(holoMirror?.boundaries || []).map((bd) => (
+                <div
+                  key={bd.boundary_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-cyan-300 font-semibold">{bd.boundary_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    {bd.entropy_bits} bits · {bd.bulk_addr}
+                  </span>
+                  <span className="text-emerald-300 text-[11px]">{bd.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>Continuous Lean4/SMT Multi-Parsec Prover</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {leanProver?.prover_id || 'SHE-LEAN4-SMT-PROVER-V1'} · Unsound Blocked: {leanProver?.unsound_blocked ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {leanProver?.theorems_proved ?? 0} proved
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Theorem ID</th>
+                  <th className="px-4 py-2">Steps / Axioms</th>
+                  <th className="px-4 py-2 text-right">Lean4 Cert</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(leanProver?.theorems || []).map((th) => (
+                  <tr key={th.theorem_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{th.theorem_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      #{th.proof_steps} · ax={th.axioms_used}
+                    </td>
+                    <td className="px-4 py-2 text-right text-cyan-300 truncate max-w-[160px]" title={th.cert_hex}>
+                      {th.cert_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

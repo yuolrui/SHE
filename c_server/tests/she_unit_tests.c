@@ -70,6 +70,9 @@
 #include "modules/mod_pulsar_clock.h"
 #include "modules/mod_vacuum_tdm.h"
 #include "modules/mod_causal_cone.h"
+#include "modules/mod_anyon_braid.h"
+#include "modules/mod_holographic_mirror.h"
+#include "modules/mod_lean_prover.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -436,6 +439,18 @@ static void test_config_loader_and_plugins(void) {
     char cc_seal[65] = {0};
     SHE_TEST_ASSERT(she_causal_cone_commit("lorentz-eu-01", 32001ULL, cc_seal, sizeof(cc_seal)) == 0 && strlen(cc_seal) == 64, "Causal Cone commits lorentz-eu-01 seq 32001 with 64-hex seal");
     SHE_TEST_ASSERT(she_causal_cone_commit("acausal-paradox-fork", 0ULL, cc_seal, sizeof(cc_seal)) != 0, "chaos: Causal Cone rejects acausal/paradox epoch or seq=0");
+
+    char ab_unitary[65] = {0};
+    SHE_TEST_ASSERT(she_anyon_braid_seal("fib-tau-lattice-01", 8U, ab_unitary, sizeof(ab_unitary)) == 0 && strlen(ab_unitary) == 64, "Anyon Braid seals fib-tau-lattice-01 charge 8 with 64-hex unitary");
+    SHE_TEST_ASSERT(she_anyon_braid_seal("decohere-rogue-braid", 99U, ab_unitary, sizeof(ab_unitary)) != 0, "chaos: Anyon Braid traps decohere/rogue braid or out-of-range charge");
+
+    uint64_t holo_addr = 0ULL;
+    SHE_TEST_ASSERT(she_holographic_mirror("ads-cft-eu-01", 4096ULL, &holo_addr) == 0 && holo_addr >= 0x90000000ULL, "Holographic Mirror maps ads-cft-eu-01 4096 bits to >= 0x90000000 bulk addr");
+    SHE_TEST_ASSERT(she_holographic_mirror("leak-corrupt-surface", 8ULL, &holo_addr) != 0, "chaos: Holographic Mirror rejects leak/corrupt boundary or sub-min bits");
+
+    char lp_cert[65] = {0};
+    SHE_TEST_ASSERT(she_lean_prover_check("cft-unitarity-inv", 33001ULL, lp_cert, sizeof(lp_cert)) == 0 && strlen(lp_cert) == 64, "Lean4 Prover certifies cft-unitarity-inv steps 33001 with 64-hex cert");
+    SHE_TEST_ASSERT(she_lean_prover_check("unsound-sorry-admit", 0ULL, lp_cert, sizeof(lp_cert)) != 0, "chaos: Lean4 Prover rejects unsound/sorry theorem or steps=0");
 }
 
 int main(void) {
