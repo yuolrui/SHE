@@ -1780,6 +1780,54 @@ const PRESETS = [
     desc: 'Proves flat-box-http-fsm cubical Kan coherence at epoch 38001.',
   },
   {
+    name: 'Segal Space (/segal-space-status)',
+    category: 'Phase 39',
+    method: 'GET',
+    path: '/segal-space-status?json=1',
+    headers: {},
+    desc: 'Inspects Grothendieck infinity-groupoid Segal-space routing complexes.',
+  },
+  {
+    name: 'Route Segal (/segal-space/route)',
+    category: 'Phase 39',
+    method: 'GET',
+    path: '/segal-space/route?groupoid=segal-kan-inf-01&dim=8',
+    headers: {},
+    desc: 'Routes segal-kan-inf-01 Kan complex at simplex dimension 8.',
+  },
+  {
+    name: 'Landauer Buf (/landauer-buf-status)',
+    category: 'Phase 39',
+    method: 'GET',
+    path: '/landauer-buf-status?json=1',
+    headers: {},
+    desc: 'Inspects Landauer-limit zero-Joule reversible ballistic switching gates.',
+  },
+  {
+    name: 'Switch Ballistic (/landauer-buf/switch)',
+    category: 'Phase 39',
+    method: 'GET',
+    path: '/landauer-buf/switch?gate=1&pj=12',
+    headers: {},
+    desc: 'Switches reversible gate 1 within 12 pJ sub-Landauer bound.',
+  },
+  {
+    name: 'Bisim Guard (/bisim-guard-status)',
+    category: 'Phase 39',
+    method: 'GET',
+    path: '/bisim-guard-status?json=1',
+    headers: {},
+    desc: 'Inspects coinductive guarded bisimulation equivalence proofs.',
+  },
+  {
+    name: 'Prove Bisim (/bisim-guard/prove)',
+    category: 'Phase 39',
+    method: 'GET',
+    path: '/bisim-guard/prove?stream=later-http-stream&epoch=39001',
+    headers: {},
+    desc: 'Proves later-http-stream coinductive bisimulation at epoch 39001.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -2070,7 +2118,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 38)
+            SHE Production Engine Presets (Phases 1 - 39)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>

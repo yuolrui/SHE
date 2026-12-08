@@ -1386,6 +1386,63 @@ interface CubicalModalSnapshot {
   modalities: CubicalModalityEntry[];
 }
 
+interface SegalGroupoidEntry {
+  groupoid_id: string;
+  simplex_dim: number;
+  throughput_gbps: number;
+  state: string;
+}
+
+interface SegalSpaceSnapshot {
+  module: string;
+  version: string;
+  fabric_id: string;
+  simplices_routed: number;
+  horn_filler_faults: number;
+  last_simplex_dim: number;
+  last_gbps: number;
+  last_groupoid_id: string;
+  groupoids: SegalGroupoidEntry[];
+}
+
+interface LandauerGateEntry {
+  gate_id: number;
+  entropy_pj: number;
+  ballistic_mpps: number;
+  state: string;
+}
+
+interface LandauerBufSnapshot {
+  module: string;
+  version: string;
+  array_id: string;
+  reversible_ops: number;
+  erasure_heat_traps: number;
+  last_gate_id: number;
+  last_entropy_pj: number;
+  last_ballistic_mpps: number;
+  gates: LandauerGateEntry[];
+}
+
+interface BisimStreamEntry {
+  stream_id: string;
+  coind_epoch: number;
+  guard_depth: number;
+  proof_hex: string;
+}
+
+interface BisimGuardSnapshot {
+  module: string;
+  version: string;
+  verifier_id: string;
+  bisims_proved: number;
+  guard_violations: number;
+  last_coind_epoch: number;
+  last_stream_id: string;
+  last_proof_hex: string;
+  streams: BisimStreamEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -1507,6 +1564,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [tqftCobordism, setTqftCobordism] = useState<TqftCobordismSnapshot | null>(null);
   const [symplecticNoether, setSymplecticNoether] = useState<SymplecticNoetherSnapshot | null>(null);
   const [cubicalModal, setCubicalModal] = useState<CubicalModalSnapshot | null>(null);
+  const [segalSpace, setSegalSpace] = useState<SegalSpaceSnapshot | null>(null);
+  const [landauerBuf, setLandauerBuf] = useState<LandauerBufSnapshot | null>(null);
+  const [bisimGuard, setBisimGuard] = useState<BisimGuardSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1517,7 +1577,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes, snRes, bkRes, omRes, mrRes, saRes, mlRes, tqRes, syRes, cuRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes, snRes, bkRes, omRes, mrRes, saRes, mlRes, tqRes, syRes, cuRes, sgRes, ldRes, bgRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1596,6 +1656,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<TqftCobordismSnapshot>('/tqft-cobordism-status?json=1'),
         queryCEngine<SymplecticNoetherSnapshot>('/symplectic-noether-status?json=1'),
         queryCEngine<CubicalModalSnapshot>('/cubical-modal-status?json=1'),
+        queryCEngine<SegalSpaceSnapshot>('/segal-space-status?json=1'),
+        queryCEngine<LandauerBufSnapshot>('/landauer-buf-status?json=1'),
+        queryCEngine<BisimGuardSnapshot>('/bisim-guard-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1692,6 +1755,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (tqRes.data) setTqftCobordism(tqRes.data);
       if (syRes.data) setSymplecticNoether(syRes.data);
       if (cuRes.data) setCubicalModal(cuRes.data);
+      if (sgRes.data) setSegalSpace(sgRes.data);
+      if (ldRes.data) setLandauerBuf(ldRes.data);
+      if (bgRes.data) setBisimGuard(bgRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -2211,6 +2277,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase39 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [sgRes, ldRes, bgRes] = await Promise.all([
+        queryCEngine<{ groupoid_id: string; simplex_dim: number; throughput_gbps: number }>('/segal-space/route?groupoid=segal-kan-inf-01&dim=8'),
+        queryCEngine<{ gate_id: number; entropy_pj: number; ballistic_mpps: number }>('/landauer-buf/switch?gate=1&pj=12'),
+        queryCEngine<{ stream_id: string; coind_epoch: number; proof_hex: string }>('/bisim-guard/prove?stream=later-http-stream&epoch=39001'),
+      ]);
+      if (sgRes.data && ldRes.data && bgRes.data) {
+        setActionBanner(
+          `Segal ${sgRes.data.groupoid_id} d=${sgRes.data.simplex_dim} (${(sgRes.data.throughput_gbps / 1000).toFixed(1)} Tbps) · Landauer G#${ldRes.data.gate_id} ${ldRes.data.entropy_pj}pJ (${(ldRes.data.ballistic_mpps / 1000).toFixed(2)} Bpps) · Bisim ${bgRes.data.stream_id} E#${bgRes.data.coind_epoch} (${bgRes.data.proof_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -2513,6 +2598,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>TQFT · Symplectic · Cubical</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase39}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-950 bg-rose-300 hover:bg-rose-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Segal · Landauer · Bisim</span>
           </button>
 
           <button
@@ -5096,6 +5190,101 @@ export const TelemetryDashboard: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-right text-violet-300 truncate max-w-[160px]" title={md.proof_hex}>
                       {md.proof_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 39 Telemetry Row: Segal-Space & Landauer Zero-Joule | Guarded Bisimulation */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-rose-400" />
+                <span>Segal-Space ∞-Groupoid &amp; Landauer Array</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {segalSpace?.fabric_id || 'SHE-SEGAL-GROUPOID-V1'} · {landauerBuf?.array_id || 'SHE-LANDAUER-REV-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-rose-300 bg-rose-950/60 border border-rose-800/60 px-2 py-0.5 rounded">
+              {segalSpace?.simplices_routed ?? 0} simp / {landauerBuf?.reversible_ops ?? 0} rev
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Segal Throughput</div>
+                <div className="text-rose-300 font-bold tabular-nums">
+                  {((segalSpace?.last_gbps ?? 0) / 1000).toFixed(1)} Tbps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Ballistic Rate</div>
+                <div className="text-emerald-300 font-bold tabular-nums">
+                  {((landauerBuf?.last_ballistic_mpps ?? 0) / 1000).toFixed(2)} Bpps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Horn Faults</div>
+                <div className="text-amber-300 font-bold tabular-nums">{segalSpace?.horn_filler_faults ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(segalSpace?.groupoids || []).map((gp) => (
+                <div
+                  key={gp.groupoid_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-rose-300 font-semibold">{gp.groupoid_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    Δ^{gp.simplex_dim} · {(gp.throughput_gbps / 1000).toFixed(1)} Tbps
+                  </span>
+                  <span className="text-emerald-300 text-[11px]">{gp.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>Coinductive Guarded Bisimulation Verifier</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {bisimGuard?.verifier_id || 'SHE-BISIM-GUARD-V1'} · Guard Traps: {bisimGuard?.guard_violations ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {bisimGuard?.bisims_proved ?? 0} proved
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Coinductive Stream</th>
+                  <th className="px-4 py-2">Epoch / Guard</th>
+                  <th className="px-4 py-2 text-right">Bisim Proof</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(bisimGuard?.streams || []).map((st) => (
+                  <tr key={st.stream_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{st.stream_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      C#{st.coind_epoch} · ▷^{st.guard_depth}
+                    </td>
+                    <td className="px-4 py-2 text-right text-rose-300 truncate max-w-[160px]" title={st.proof_hex}>
+                      {st.proof_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

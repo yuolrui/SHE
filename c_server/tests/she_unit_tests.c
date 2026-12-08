@@ -88,6 +88,9 @@
 #include "modules/mod_tqft_cobordism.h"
 #include "modules/mod_symplectic_noether.h"
 #include "modules/mod_cubical_modal.h"
+#include "modules/mod_segal_space.h"
+#include "modules/mod_landauer_buf.h"
+#include "modules/mod_bisim_guard.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -526,6 +529,18 @@ static void test_config_loader_and_plugins(void) {
     char cm_hex[65] = {0};
     SHE_TEST_ASSERT(she_cubical_modal_prove("flat-box-http-fsm", 38001ULL, cm_hex, sizeof(cm_hex)) == 0 && strlen(cm_hex) == 64, "Cubical Modal proves flat-box-http-fsm epoch 38001 with 64-hex proof");
     SHE_TEST_ASSERT(she_cubical_modal_prove("nonkan-incoherent-paradox", 0ULL, cm_hex, sizeof(cm_hex)) != 0, "chaos: Cubical Modal blocks nonkan/incoherent modality or epoch=0");
+
+    uint64_t ss_gbps = 0ULL;
+    SHE_TEST_ASSERT(she_segal_space_route("segal-kan-inf-01", 8U, &ss_gbps) == 0 && ss_gbps >= 16800ULL, "Segal Space routes segal-kan-inf-01 dim 8 with >= 16800 Gbps");
+    SHE_TEST_ASSERT(she_segal_space_route("nonkan-fractured-rogue", 0U, &ss_gbps) != 0, "chaos: Segal Space traps nonkan/fractured groupoid or dim=0");
+
+    uint64_t lb_mpps = 0ULL;
+    SHE_TEST_ASSERT(she_landauer_switch(1U, 12U, &lb_mpps) == 0 && lb_mpps >= 2000ULL, "Landauer Buf switches gate 1 at 12 pJ with >= 2000 Mpps ballistic rate");
+    SHE_TEST_ASSERT(she_landauer_switch(99U, 0U, &lb_mpps) != 0, "chaos: Landauer Buf rejects out-of-range gate or zero entropy_pj");
+
+    char bg_hex[65] = {0};
+    SHE_TEST_ASSERT(she_bisim_guard_prove("later-http-stream", 39001ULL, bg_hex, sizeof(bg_hex)) == 0 && strlen(bg_hex) == 64, "Bisim Guard proves later-http-stream epoch 39001 with 64-hex proof");
+    SHE_TEST_ASSERT(she_bisim_guard_prove("unguarded-divergent-paradox", 0ULL, bg_hex, sizeof(bg_hex)) != 0, "chaos: Bisim Guard blocks unguarded/divergent stream or epoch=0");
 }
 
 int main(void) {

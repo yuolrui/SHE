@@ -113,6 +113,9 @@
 #include "modules/mod_tqft_cobordism.h"
 #include "modules/mod_symplectic_noether.h"
 #include "modules/mod_cubical_modal.h"
+#include "modules/mod_segal_space.h"
+#include "modules/mod_landauer_buf.h"
+#include "modules/mod_bisim_guard.h"
 #include "core/she_config.h"
 #include "security/she_security.h"
 #include <stdlib.h>
@@ -321,6 +324,9 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     she_plugins_register(srv, mod_tqft_cobordism_plugin_init());
     she_plugins_register(srv, mod_symplectic_noether_plugin_init());
     she_plugins_register(srv, mod_cubical_modal_plugin_init());
+    she_plugins_register(srv, mod_segal_space_plugin_init());
+    she_plugins_register(srv, mod_landauer_buf_plugin_init());
+    she_plugins_register(srv, mod_bisim_guard_plugin_init());
     she_plugins_register(srv, mod_proxy_plugin_init());
     she_plugins_register(srv, mod_deflate_plugin_init());
     she_plugins_register(srv, mod_status_plugin_init());
