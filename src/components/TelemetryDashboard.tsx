@@ -1443,6 +1443,63 @@ interface BisimGuardSnapshot {
   streams: BisimStreamEntry[];
 }
 
+interface OperadTreeEntry {
+  operad_id: string;
+  arity: number;
+  throughput_gbps: number;
+  state: string;
+}
+
+interface OperadRouterSnapshot {
+  module: string;
+  version: string;
+  fabric_id: string;
+  trees_routed: number;
+  dendroid_faults: number;
+  last_arity: number;
+  last_gbps: number;
+  last_operad_id: string;
+  operads: OperadTreeEntry[];
+}
+
+interface HawkingHorizonEntry {
+  horizon_id: number;
+  temp_mk: number;
+  bulk_mpps: number;
+  state: string;
+}
+
+interface HawkingPageSnapshot {
+  module: string;
+  version: string;
+  balancer_id: string;
+  phase_shifts_total: number;
+  thermal_collapses: number;
+  last_horizon_id: number;
+  last_temp_mk: number;
+  last_bulk_mpps: number;
+  horizons: HawkingHorizonEntry[];
+}
+
+interface DirectedCatEntry {
+  cat_id: string;
+  epoch: number;
+  hom_dim: number;
+  proof_hex: string;
+}
+
+interface DirectedUnivSnapshot {
+  module: string;
+  version: string;
+  prover_id: string;
+  functors_proved: number;
+  functor_violations: number;
+  last_epoch: number;
+  last_cat_id: string;
+  last_proof_hex: string;
+  categories: DirectedCatEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -1567,6 +1624,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [segalSpace, setSegalSpace] = useState<SegalSpaceSnapshot | null>(null);
   const [landauerBuf, setLandauerBuf] = useState<LandauerBufSnapshot | null>(null);
   const [bisimGuard, setBisimGuard] = useState<BisimGuardSnapshot | null>(null);
+  const [operadRouter, setOperadRouter] = useState<OperadRouterSnapshot | null>(null);
+  const [hawkingPage, setHawkingPage] = useState<HawkingPageSnapshot | null>(null);
+  const [directedUniv, setDirectedUniv] = useState<DirectedUnivSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1577,7 +1637,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes, snRes, bkRes, omRes, mrRes, saRes, mlRes, tqRes, syRes, cuRes, sgRes, ldRes, bgRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes, snRes, bkRes, omRes, mrRes, saRes, mlRes, tqRes, syRes, cuRes, sgRes, ldRes, bgRes, opRes, hpRes, duRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1659,6 +1719,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<SegalSpaceSnapshot>('/segal-space-status?json=1'),
         queryCEngine<LandauerBufSnapshot>('/landauer-buf-status?json=1'),
         queryCEngine<BisimGuardSnapshot>('/bisim-guard-status?json=1'),
+        queryCEngine<OperadRouterSnapshot>('/operad-router-status?json=1'),
+        queryCEngine<HawkingPageSnapshot>('/hawking-page-status?json=1'),
+        queryCEngine<DirectedUnivSnapshot>('/directed-univ-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1758,6 +1821,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (sgRes.data) setSegalSpace(sgRes.data);
       if (ldRes.data) setLandauerBuf(ldRes.data);
       if (bgRes.data) setBisimGuard(bgRes.data);
+      if (opRes.data) setOperadRouter(opRes.data);
+      if (hpRes.data) setHawkingPage(hpRes.data);
+      if (duRes.data) setDirectedUniv(duRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -2296,6 +2362,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase40 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [opRes, hpRes, duRes] = await Promise.all([
+        queryCEngine<{ operad_id: string; arity: number; throughput_gbps: number }>('/operad-router/route?operad=dendroid-inf-01&arity=12'),
+        queryCEngine<{ horizon_id: number; temp_mk: number; bulk_mpps: number }>('/hawking-page/balance?horizon=1&temp_mk=250'),
+        queryCEngine<{ cat_id: string; epoch: number; proof_hex: string }>('/directed-univ/prove?cat=segal-bicat-http&epoch=40001'),
+      ]);
+      if (opRes.data && hpRes.data && duRes.data) {
+        setActionBanner(
+          `Operad ${opRes.data.operad_id} a=${opRes.data.arity} (${(opRes.data.throughput_gbps / 1000).toFixed(1)} Tbps) · Hawking H#${hpRes.data.horizon_id} ${hpRes.data.temp_mk}mK (${(hpRes.data.bulk_mpps / 1000).toFixed(2)} Bpps) · Directed ${duRes.data.cat_id} E#${duRes.data.epoch} (${duRes.data.proof_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -2607,6 +2692,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>Segal · Landauer · Bisim</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase40}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-950 bg-sky-300 hover:bg-sky-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Operad · Hawking · Directed</span>
           </button>
 
           <button
@@ -5277,14 +5371,109 @@ export const TelemetryDashboard: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {(bisimGuard?.streams || []).map((st) => (
-                  <tr key={st.stream_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
-                    <td className="px-4 py-2 text-emerald-300 font-bold">{st.stream_id}</td>
+                  {(bisimGuard?.streams || []).map((st) => (
+                    <tr key={st.stream_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                      <td className="px-4 py-2 text-emerald-300 font-bold">{st.stream_id}</td>
+                      <td className="px-4 py-2 text-slate-200 tabular-nums">
+                        C#{st.coind_epoch} · ▷^{st.guard_depth}
+                      </td>
+                      <td className="px-4 py-2 text-right text-rose-300 truncate max-w-[160px]" title={st.proof_hex}>
+                        {st.proof_hex.slice(0, 14)}…
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+      {/* Phase 40 Telemetry Row: Dendroidal ∞-Operad & Hawking-Page | Directed Univalence */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-sky-400" />
+                <span>Dendroidal ∞-Operad &amp; Hawking-Page Balancer</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {operadRouter?.fabric_id || 'SHE-OPERAD-GRAPH-V1'} · {hawkingPage?.balancer_id || 'SHE-HAWKING-PAGE-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-sky-300 bg-sky-950/60 border border-sky-800/60 px-2 py-0.5 rounded">
+              {operadRouter?.trees_routed ?? 0} trees / {hawkingPage?.phase_shifts_total ?? 0} shifts
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Operad Throughput</div>
+                <div className="text-sky-300 font-bold tabular-nums">
+                  {((operadRouter?.last_gbps ?? 0) / 1000).toFixed(1)} Tbps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Hawking Bulk Rate</div>
+                <div className="text-emerald-300 font-bold tabular-nums">
+                  {((hawkingPage?.last_bulk_mpps ?? 0) / 1000).toFixed(2)} Bpps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Dendroid Faults</div>
+                <div className="text-amber-300 font-bold tabular-nums">{operadRouter?.dendroid_faults ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(operadRouter?.operads || []).map((op) => (
+                <div
+                  key={op.operad_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-sky-300 font-semibold">{op.operad_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    a={op.arity} · {(op.throughput_gbps / 1000).toFixed(1)} Tbps
+                  </span>
+                  <span className="text-emerald-300 text-[11px]">{op.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>Directed Univalence Computational Prover</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {directedUniv?.prover_id || 'SHE-DIRECTED-UNIV-V1'} · Violations: {directedUniv?.functor_violations ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {directedUniv?.functors_proved ?? 0} proved
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">∞-Category ID</th>
+                  <th className="px-4 py-2">Epoch / Hom Dim</th>
+                  <th className="px-4 py-2 text-right">Directed Proof</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(directedUniv?.categories || []).map((ct) => (
+                  <tr key={ct.cat_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{ct.cat_id}</td>
                     <td className="px-4 py-2 text-slate-200 tabular-nums">
-                      C#{st.coind_epoch} · ▷^{st.guard_depth}
+                      E#{ct.epoch} · hom_{ct.hom_dim}
                     </td>
-                    <td className="px-4 py-2 text-right text-rose-300 truncate max-w-[160px]" title={st.proof_hex}>
-                      {st.proof_hex.slice(0, 14)}…
+                    <td className="px-4 py-2 text-right text-sky-300 truncate max-w-[160px]" title={ct.proof_hex}>
+                      {ct.proof_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

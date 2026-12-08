@@ -91,6 +91,9 @@
 #include "modules/mod_segal_space.h"
 #include "modules/mod_landauer_buf.h"
 #include "modules/mod_bisim_guard.h"
+#include "modules/mod_operad_router.h"
+#include "modules/mod_hawking_page.h"
+#include "modules/mod_directed_univ.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -541,6 +544,18 @@ static void test_config_loader_and_plugins(void) {
     char bg_hex[65] = {0};
     SHE_TEST_ASSERT(she_bisim_guard_prove("later-http-stream", 39001ULL, bg_hex, sizeof(bg_hex)) == 0 && strlen(bg_hex) == 64, "Bisim Guard proves later-http-stream epoch 39001 with 64-hex proof");
     SHE_TEST_ASSERT(she_bisim_guard_prove("unguarded-divergent-paradox", 0ULL, bg_hex, sizeof(bg_hex)) != 0, "chaos: Bisim Guard blocks unguarded/divergent stream or epoch=0");
+
+    uint64_t or_gbps = 0ULL;
+    SHE_TEST_ASSERT(she_operad_route("dendroid-inf-01", 12U, &or_gbps) == 0 && or_gbps >= 20000ULL, "Operad Router routes dendroid-inf-01 arity 12 with >= 20000 Gbps");
+    SHE_TEST_ASSERT(she_operad_route("nonkan-cyclic_err-rogue", 0U, &or_gbps) != 0, "chaos: Operad Router traps nonkan/cyclic_err operad or arity=0");
+
+    uint64_t hp_mpps = 0ULL;
+    SHE_TEST_ASSERT(she_hawking_balance(1U, 250U, &hp_mpps) == 0 && hp_mpps >= 2500ULL, "Hawking-Page balances horizon 1 at 250 mK with >= 2500 Mpps bulk throughput");
+    SHE_TEST_ASSERT(she_hawking_balance(99U, 0U, &hp_mpps) != 0, "chaos: Hawking-Page rejects out-of-range horizon or zero temp_mk");
+
+    char du_hex[65] = {0};
+    SHE_TEST_ASSERT(she_directed_univalence_prove("segal-bicat-http", 40001ULL, du_hex, sizeof(du_hex)) == 0 && strlen(du_hex) == 64, "Directed Univ proves segal-bicat-http epoch 40001 with 64-hex proof");
+    SHE_TEST_ASSERT(she_directed_univalence_prove("nonmonotone-cycle-paradox", 0ULL, du_hex, sizeof(du_hex)) != 0, "chaos: Directed Univ blocks nonmonotone/cycle functor or epoch=0");
 }
 
 int main(void) {

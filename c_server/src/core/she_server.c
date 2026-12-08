@@ -116,6 +116,9 @@
 #include "modules/mod_segal_space.h"
 #include "modules/mod_landauer_buf.h"
 #include "modules/mod_bisim_guard.h"
+#include "modules/mod_operad_router.h"
+#include "modules/mod_hawking_page.h"
+#include "modules/mod_directed_univ.h"
 #include "core/she_config.h"
 #include "security/she_security.h"
 #include <stdlib.h>
@@ -327,6 +330,9 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     she_plugins_register(srv, mod_segal_space_plugin_init());
     she_plugins_register(srv, mod_landauer_buf_plugin_init());
     she_plugins_register(srv, mod_bisim_guard_plugin_init());
+    she_plugins_register(srv, mod_operad_router_plugin_init());
+    she_plugins_register(srv, mod_hawking_page_plugin_init());
+    she_plugins_register(srv, mod_directed_univ_plugin_init());
     she_plugins_register(srv, mod_proxy_plugin_init());
     she_plugins_register(srv, mod_deflate_plugin_init());
     she_plugins_register(srv, mod_status_plugin_init());

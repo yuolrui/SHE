@@ -1828,6 +1828,54 @@ const PRESETS = [
     desc: 'Proves later-http-stream coinductive bisimulation at epoch 39001.',
   },
   {
+    name: 'Operad Router (/operad-router-status)',
+    category: 'Phase 40',
+    method: 'GET',
+    path: '/operad-router-status?json=1',
+    headers: {},
+    desc: 'Inspects dendroidal infinity-operad multi-tree optical routing complexes.',
+  },
+  {
+    name: 'Route Operad (/operad-router/route)',
+    category: 'Phase 40',
+    method: 'GET',
+    path: '/operad-router/route?operad=dendroid-inf-01&arity=12',
+    headers: {},
+    desc: 'Routes dendroid-inf-01 infinity-operad multi-tree at arity 12.',
+  },
+  {
+    name: 'Hawking-Page (/hawking-page-status)',
+    category: 'Phase 40',
+    method: 'GET',
+    path: '/hawking-page-status?json=1',
+    headers: {},
+    desc: 'Inspects Hawking-Page holographic bulk-phase congestion horizons.',
+  },
+  {
+    name: 'Balance Bulk (/hawking-page/balance)',
+    category: 'Phase 40',
+    method: 'GET',
+    path: '/hawking-page/balance?horizon=1&temp_mk=250',
+    headers: {},
+    desc: 'Balances AdS horizon 1 bulk phase transition at 250 mK.',
+  },
+  {
+    name: 'Directed Univ (/directed-univ-status)',
+    category: 'Phase 40',
+    method: 'GET',
+    path: '/directed-univ-status?json=1',
+    headers: {},
+    desc: 'Inspects directed univalence computational equivalence proofs.',
+  },
+  {
+    name: 'Prove Directed (/directed-univ/prove)',
+    category: 'Phase 40',
+    method: 'GET',
+    path: '/directed-univ/prove?cat=segal-bicat-http&epoch=40001',
+    headers: {},
+    desc: 'Proves segal-bicat-http directed functorial univalence at epoch 40001.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -2118,7 +2166,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 39)
+            SHE Production Engine Presets (Phases 1 - 40)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>
