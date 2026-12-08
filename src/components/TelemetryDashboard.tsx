@@ -1272,6 +1272,120 @@ interface OmegaProverSnapshot {
   axioms: OmegaAxiomEntry[];
 }
 
+interface MeraTensorEntry {
+  tensor_id: string;
+  scale_depth: number;
+  throughput_gbps: number;
+  state: string;
+}
+
+interface MeraRouterSnapshot {
+  module: string;
+  version: string;
+  fabric_id: string;
+  renorm_steps_total: number;
+  entanglement_faults: number;
+  last_scale_depth: number;
+  last_gbps: number;
+  last_tensor_id: string;
+  tensors: MeraTensorEntry[];
+}
+
+interface SchwingerCavityEntry {
+  cavity_id: number;
+  field_kv_m: number;
+  gain_mbps: number;
+  state: string;
+}
+
+interface SchwingerAmpSnapshot {
+  module: string;
+  version: string;
+  matrix_id: string;
+  amplifications_total: number;
+  pair_breakdown_traps: number;
+  last_cavity_id: number;
+  last_field_kv_m: number;
+  last_gain_mbps: number;
+  cavities: SchwingerCavityEntry[];
+}
+
+interface MartinLofJudgmentEntry {
+  term_id: string;
+  univ_epoch: number;
+  universe_level: number;
+  proof_hex: string;
+}
+
+interface MartinLofKernelSnapshot {
+  module: string;
+  version: string;
+  prover_id: string;
+  terms_checked: number;
+  universe_violations: number;
+  last_univ_epoch: number;
+  last_term_id: string;
+  last_proof_hex: string;
+  judgments: MartinLofJudgmentEntry[];
+}
+
+interface TqftManifoldEntry {
+  manifold_id: string;
+  genus: number;
+  throughput_gbps: number;
+  state: string;
+}
+
+interface TqftCobordismSnapshot {
+  module: string;
+  version: string;
+  fabric_id: string;
+  gluings_completed: number;
+  cobordism_tears: number;
+  last_genus: number;
+  last_gbps: number;
+  last_manifold_id: string;
+  manifolds: TqftManifoldEntry[];
+}
+
+interface SymplecticOrbitEntry {
+  manifold_dim: number;
+  flux_quanta: number;
+  invariant_kbps: number;
+  state: string;
+}
+
+interface SymplecticNoetherSnapshot {
+  module: string;
+  version: string;
+  router_id: string;
+  cycles_conserved: number;
+  liouville_drifts: number;
+  last_manifold_dim: number;
+  last_flux_quanta: number;
+  last_invariant_kbps: number;
+  orbits: SymplecticOrbitEntry[];
+}
+
+interface CubicalModalityEntry {
+  modality_id: string;
+  epoch: number;
+  kan_dim: number;
+  proof_hex: string;
+}
+
+interface CubicalModalSnapshot {
+  module: string;
+  version: string;
+  prover_id: string;
+  coherences_proved: number;
+  modality_faults: number;
+  last_epoch: number;
+  last_modality_id: string;
+  last_proof_hex: string;
+  modalities: CubicalModalityEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -1387,6 +1501,12 @@ export const TelemetryDashboard: React.FC = () => {
   const [stringNet, setStringNet] = useState<StringNetSnapshot | null>(null);
   const [bekensteinBuf, setBekensteinBuf] = useState<BekensteinBufSnapshot | null>(null);
   const [omegaProver, setOmegaProver] = useState<OmegaProverSnapshot | null>(null);
+  const [meraRouter, setMeraRouter] = useState<MeraRouterSnapshot | null>(null);
+  const [schwingerAmp, setSchwingerAmp] = useState<SchwingerAmpSnapshot | null>(null);
+  const [martinLofKernel, setMartinLofKernel] = useState<MartinLofKernelSnapshot | null>(null);
+  const [tqftCobordism, setTqftCobordism] = useState<TqftCobordismSnapshot | null>(null);
+  const [symplecticNoether, setSymplecticNoether] = useState<SymplecticNoetherSnapshot | null>(null);
+  const [cubicalModal, setCubicalModal] = useState<CubicalModalSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1397,7 +1517,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes, snRes, bkRes, omRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes, snRes, bkRes, omRes, mrRes, saRes, mlRes, tqRes, syRes, cuRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1470,6 +1590,12 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<StringNetSnapshot>('/string-net-status?json=1'),
         queryCEngine<BekensteinBufSnapshot>('/bekenstein-buf-status?json=1'),
         queryCEngine<OmegaProverSnapshot>('/omega-prover-status?json=1'),
+        queryCEngine<MeraRouterSnapshot>('/mera-router-status?json=1'),
+        queryCEngine<SchwingerAmpSnapshot>('/schwinger-amp-status?json=1'),
+        queryCEngine<MartinLofKernelSnapshot>('/martinlof-kernel-status?json=1'),
+        queryCEngine<TqftCobordismSnapshot>('/tqft-cobordism-status?json=1'),
+        queryCEngine<SymplecticNoetherSnapshot>('/symplectic-noether-status?json=1'),
+        queryCEngine<CubicalModalSnapshot>('/cubical-modal-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1560,6 +1686,12 @@ export const TelemetryDashboard: React.FC = () => {
       if (snRes.data) setStringNet(snRes.data);
       if (bkRes.data) setBekensteinBuf(bkRes.data);
       if (omRes.data) setOmegaProver(omRes.data);
+      if (mrRes.data) setMeraRouter(mrRes.data);
+      if (saRes.data) setSchwingerAmp(saRes.data);
+      if (mlRes.data) setMartinLofKernel(mlRes.data);
+      if (tqRes.data) setTqftCobordism(tqRes.data);
+      if (syRes.data) setSymplecticNoether(syRes.data);
+      if (cuRes.data) setCubicalModal(cuRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -2041,6 +2173,44 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase37 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [mrRes, saRes, mlRes] = await Promise.all([
+        queryCEngine<{ tensor_id: string; scale_depth: number; throughput_gbps: number }>('/mera-router/renormalize?tensor=mera-ads-eu-01&depth=16'),
+        queryCEngine<{ cavity_id: number; field_kv_m: number; gain_mbps: number }>('/schwinger-amp/amplify?cavity=1&field=2400'),
+        queryCEngine<{ term_id: string; univ_epoch: number; proof_hex: string }>('/martinlof-kernel/check?term=pi-type-http-fsm&epoch=37001'),
+      ]);
+      if (mrRes.data && saRes.data && mlRes.data) {
+        setActionBanner(
+          `MERA ${mrRes.data.tensor_id} D=${mrRes.data.scale_depth} (${(mrRes.data.throughput_gbps / 1000).toFixed(1)} Tbps) · Schwinger C#${saRes.data.cavity_id} ${saRes.data.field_kv_m}kV/m (${(saRes.data.gain_mbps / 1e6).toFixed(2)} Tbps) · Martin-Löf ${mlRes.data.term_id} E#${mlRes.data.univ_epoch} (${mlRes.data.proof_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
+  const handleRunPhase38 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [tqRes, syRes, cuRes] = await Promise.all([
+        queryCEngine<{ manifold_id: string; genus: number; throughput_gbps: number }>('/tqft-cobordism/glue?manifold=atiyah-segal-g2-eu&genus=4'),
+        queryCEngine<{ manifold_dim: number; flux_quanta: number; invariant_kbps: number }>('/symplectic-noether/conserve?dim=6&quanta=4096'),
+        queryCEngine<{ modality_id: string; epoch: number; proof_hex: string }>('/cubical-modal/prove?modality=flat-box-http-fsm&epoch=38001'),
+      ]);
+      if (tqRes.data && syRes.data && cuRes.data) {
+        setActionBanner(
+          `TQFT ${tqRes.data.manifold_id} g=${tqRes.data.genus} (${(tqRes.data.throughput_gbps / 1000).toFixed(1)} Tbps) · Symplectic D=${syRes.data.manifold_dim} Q=${syRes.data.flux_quanta} (${(syRes.data.invariant_kbps / 1e9).toFixed(2)} Tbps) · Cubical ${cuRes.data.modality_id} E#${cuRes.data.epoch} (${cuRes.data.proof_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -2325,6 +2495,24 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>String-Net · Bekenstein · Omega</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase37}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-950 bg-amber-300 hover:bg-amber-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>MERA · Schwinger · Martin-Löf</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase38}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-violet-950 bg-violet-300 hover:bg-violet-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>TQFT · Symplectic · Cubical</span>
           </button>
 
           <button
@@ -4718,6 +4906,196 @@ export const TelemetryDashboard: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-right text-cyan-300 truncate max-w-[160px]" title={ax.cert_hex}>
                       {ax.cert_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 37 Telemetry Row: MERA Tensor Router & Schwinger Vacuum Amplifier | Martin-Löf Type Kernel */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-amber-400" />
+                <span>MERA Tensor Router &amp; Schwinger Vacuum Amp</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {meraRouter?.fabric_id || 'SHE-MERA-TENSOR-V1'} · {schwingerAmp?.matrix_id || 'SHE-SCHWINGER-AMP-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-amber-300 bg-amber-950/60 border border-amber-800/60 px-2 py-0.5 rounded">
+              {meraRouter?.renorm_steps_total ?? 0} renorm / {schwingerAmp?.amplifications_total ?? 0} amp
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">MERA Throughput</div>
+                <div className="text-amber-300 font-bold tabular-nums">
+                  {((meraRouter?.last_gbps ?? 0) / 1000).toFixed(1)} Tbps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Schwinger Gain</div>
+                <div className="text-emerald-300 font-bold tabular-nums">
+                  {((schwingerAmp?.last_gain_mbps ?? 0) / 1e6).toFixed(2)} Tbps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Tensor Faults</div>
+                <div className="text-cyan-300 font-bold tabular-nums">{meraRouter?.entanglement_faults ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(meraRouter?.tensors || []).map((tn) => (
+                <div
+                  key={tn.tensor_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-amber-300 font-semibold">{tn.tensor_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    D={tn.scale_depth} · {(tn.throughput_gbps / 1000).toFixed(1)} Tbps
+                  </span>
+                  <span className="text-emerald-300 text-[11px]">{tn.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>Constructive Martin-Löf Type Kernel</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {martinLofKernel?.prover_id || 'SHE-MARTINLOF-TT-V1'} · Universe Traps: {martinLofKernel?.universe_violations ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {martinLofKernel?.terms_checked ?? 0} checked
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Dependent Term ID</th>
+                  <th className="px-4 py-2">Epoch / Univ</th>
+                  <th className="px-4 py-2 text-right">Type Proof</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(martinLofKernel?.judgments || []).map((jg) => (
+                  <tr key={jg.term_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{jg.term_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      U#{jg.univ_epoch} · 𝒰_{jg.universe_level}
+                    </td>
+                    <td className="px-4 py-2 text-right text-amber-300 truncate max-w-[160px]" title={jg.proof_hex}>
+                      {jg.proof_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 38 Telemetry Row: TQFT Cobordism & Symplectic Noether | Cubical Modal Prover */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-violet-400" />
+                <span>TQFT Cobordism &amp; Symplectic Noether Router</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {tqftCobordism?.fabric_id || 'SHE-TQFT-COBORDISM-V1'} · {symplecticNoether?.router_id || 'SHE-SYMPLECTIC-NOETHER-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-violet-300 bg-violet-950/60 border border-violet-800/60 px-2 py-0.5 rounded">
+              {tqftCobordism?.gluings_completed ?? 0} glued / {symplecticNoether?.cycles_conserved ?? 0} cons
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">TQFT Throughput</div>
+                <div className="text-violet-300 font-bold tabular-nums">
+                  {((tqftCobordism?.last_gbps ?? 0) / 1000).toFixed(1)} Tbps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Noether Flux</div>
+                <div className="text-emerald-300 font-bold tabular-nums">
+                  {((symplecticNoether?.last_invariant_kbps ?? 0) / 1e9).toFixed(2)} Tbps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Cobordism Tears</div>
+                <div className="text-amber-300 font-bold tabular-nums">{tqftCobordism?.cobordism_tears ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(tqftCobordism?.manifolds || []).map((mf) => (
+                <div
+                  key={mf.manifold_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-violet-300 font-semibold">{mf.manifold_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    g={mf.genus} · {(mf.throughput_gbps / 1000).toFixed(1)} Tbps
+                  </span>
+                  <span className="text-emerald-300 text-[11px]">{mf.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>Modal HoTT Cubical Coherence Prover</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {cubicalModal?.prover_id || 'SHE-CUBICAL-MODAL-V1'} · Modality Faults: {cubicalModal?.modality_faults ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {cubicalModal?.coherences_proved ?? 0} proved
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Modal Kan Term</th>
+                  <th className="px-4 py-2">Epoch / Kan Dim</th>
+                  <th className="px-4 py-2 text-right">Coherence Proof</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(cubicalModal?.modalities || []).map((md) => (
+                  <tr key={md.modality_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{md.modality_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      E#{md.epoch} · □^{md.kan_dim}
+                    </td>
+                    <td className="px-4 py-2 text-right text-violet-300 truncate max-w-[160px]" title={md.proof_hex}>
+                      {md.proof_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

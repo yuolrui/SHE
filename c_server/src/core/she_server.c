@@ -107,6 +107,12 @@
 #include "modules/mod_string_net.h"
 #include "modules/mod_bekenstein_buf.h"
 #include "modules/mod_omega_prover.h"
+#include "modules/mod_mera_router.h"
+#include "modules/mod_schwinger_amp.h"
+#include "modules/mod_martinlof_kernel.h"
+#include "modules/mod_tqft_cobordism.h"
+#include "modules/mod_symplectic_noether.h"
+#include "modules/mod_cubical_modal.h"
 #include "core/she_config.h"
 #include "security/she_security.h"
 #include <stdlib.h>
@@ -309,6 +315,12 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     she_plugins_register(srv, mod_string_net_plugin_init());
     she_plugins_register(srv, mod_bekenstein_buf_plugin_init());
     she_plugins_register(srv, mod_omega_prover_plugin_init());
+    she_plugins_register(srv, mod_mera_router_plugin_init());
+    she_plugins_register(srv, mod_schwinger_amp_plugin_init());
+    she_plugins_register(srv, mod_martinlof_kernel_plugin_init());
+    she_plugins_register(srv, mod_tqft_cobordism_plugin_init());
+    she_plugins_register(srv, mod_symplectic_noether_plugin_init());
+    she_plugins_register(srv, mod_cubical_modal_plugin_init());
     she_plugins_register(srv, mod_proxy_plugin_init());
     she_plugins_register(srv, mod_deflate_plugin_init());
     she_plugins_register(srv, mod_status_plugin_init());

@@ -74,11 +74,11 @@ export const PluginsView: React.FC = () => {
       {/* Intro Header */}
       <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-6">
         <div className="flex items-center gap-2 text-xs text-slate-400 font-mono mb-2">
-          <span className="text-emerald-400 font-bold">SHE: Phase 36 Active</span>
+          <span className="text-emerald-400 font-bold">SHE: Phase 38 Active</span>
           <span aria-hidden="true">·</span>
           <span>Modular she_plugin_t Subsystem</span>
           <span aria-hidden="true">·</span>
-          <span>107 Active Modular Plugins</span>
+          <span>113 Active Modular Plugins</span>
         </div>
         <h2 className="text-xl font-bold text-white tracking-tight">
           SHE Modular Pipeline & Configuration Workbench
@@ -86,7 +86,9 @@ export const PluginsView: React.FC = () => {
         <p className="text-xs text-slate-300 leading-relaxed max-w-3xl mt-1">
           SHE&apos;s modular architecture decouples high-level HTTP features into isolated plugins that hook into URI cleaning,
           subrequest evaluation, and response finalization. Built-in modules include <code className="text-emerald-300">she_security</code>,{' '}
-          <code className="text-emerald-300">mod_string_net</code>, <code className="text-emerald-300">mod_bekenstein_buf</code>,{' '}
+          <code className="text-emerald-300">mod_tqft_cobordism</code>, <code className="text-emerald-300">mod_symplectic_noether</code>,{' '}
+          <code className="text-emerald-300">mod_cubical_modal</code>, <code className="text-emerald-300">mod_mera_router</code>, <code className="text-emerald-300">mod_schwinger_amp</code>,{' '}
+          <code className="text-emerald-300">mod_martinlof_kernel</code>, <code className="text-emerald-300">mod_string_net</code>, <code className="text-emerald-300">mod_bekenstein_buf</code>,{' '}
           <code className="text-emerald-300">mod_omega_prover</code>, <code className="text-emerald-300">mod_yang_mills</code>,{' '}
           <code className="text-emerald-300">mod_casimir_switch</code>,{' '}
           <code className="text-emerald-300">mod_topos_ledger</code>, <code className="text-emerald-300">mod_floquet_qec</code>,{' '}

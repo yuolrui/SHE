@@ -82,6 +82,12 @@
 #include "modules/mod_string_net.h"
 #include "modules/mod_bekenstein_buf.h"
 #include "modules/mod_omega_prover.h"
+#include "modules/mod_mera_router.h"
+#include "modules/mod_schwinger_amp.h"
+#include "modules/mod_martinlof_kernel.h"
+#include "modules/mod_tqft_cobordism.h"
+#include "modules/mod_symplectic_noether.h"
+#include "modules/mod_cubical_modal.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -496,6 +502,30 @@ static void test_config_loader_and_plugins(void) {
     char om_hex[65] = {0};
     SHE_TEST_ASSERT(she_omega_induct_prove("omega-fsm-induct", 36001ULL, om_hex, sizeof(om_hex)) == 0 && strlen(om_hex) == 64, "Omega Prover certifies omega-fsm-induct epoch 36001 with 64-hex cert");
     SHE_TEST_ASSERT(she_omega_induct_prove("paradox-undecidable-axiom", 0ULL, om_hex, sizeof(om_hex)) != 0, "chaos: Omega Prover blocks paradox/undecidable axiom or epoch=0");
+
+    uint64_t mr_gbps = 0ULL;
+    SHE_TEST_ASSERT(she_mera_renormalize("mera-ads-eu-01", 16U, &mr_gbps) == 0 && mr_gbps >= 9000ULL, "MERA Router renormalizes mera-ads-eu-01 depth 16 with >= 9000 Gbps");
+    SHE_TEST_ASSERT(she_mera_renormalize("fracture-disentangled-rogue", 1U, &mr_gbps) != 0, "chaos: MERA Router traps fracture/disentangled tensor or depth < 2");
+
+    uint64_t sa_mbps = 0ULL;
+    SHE_TEST_ASSERT(she_schwinger_amplify(1U, 2400U, &sa_mbps) == 0 && sa_mbps >= 4000000ULL, "Schwinger Amp amplifies cavity 1 at 2400 kV/m with >= 4 Tbps gain");
+    SHE_TEST_ASSERT(she_schwinger_amplify(99U, 10U, &sa_mbps) != 0, "chaos: Schwinger Amp rejects out-of-range cavity or sub-min E-field");
+
+    char ml_hex[65] = {0};
+    SHE_TEST_ASSERT(she_martinlof_check("pi-type-http-fsm", 37001ULL, ml_hex, sizeof(ml_hex)) == 0 && strlen(ml_hex) == 64, "Martin-Lof Kernel verifies pi-type-http-fsm epoch 37001 with 64-hex proof");
+    SHE_TEST_ASSERT(she_martinlof_check("girard-type-in-type-paradox", 0ULL, ml_hex, sizeof(ml_hex)) != 0, "chaos: Martin-Lof Kernel traps Girard type-in-type paradox or epoch=0");
+
+    uint64_t tq_gbps = 0ULL;
+    SHE_TEST_ASSERT(she_tqft_cobordism_glue("atiyah-segal-g2-eu", 4U, &tq_gbps) == 0 && tq_gbps >= 12600ULL, "TQFT Cobordism glues atiyah-segal-g2-eu genus 4 with >= 12600 Gbps");
+    SHE_TEST_ASSERT(she_tqft_cobordism_glue("torn-singular-rogue", 0U, &tq_gbps) != 0, "chaos: TQFT Cobordism traps torn/singular manifold or genus=0");
+
+    uint64_t sn_inv = 0ULL;
+    SHE_TEST_ASSERT(she_symplectic_conserve(6U, 4096U, &sn_inv) == 0 && sn_inv >= 8000000000ULL, "Symplectic Noether conserves dim 6 flux 4096 with >= 8 Tbps invariant");
+    SHE_TEST_ASSERT(she_symplectic_conserve(3U, 10U, &sn_inv) != 0, "chaos: Symplectic Noether rejects odd manifold dim or sub-min flux quanta");
+
+    char cm_hex[65] = {0};
+    SHE_TEST_ASSERT(she_cubical_modal_prove("flat-box-http-fsm", 38001ULL, cm_hex, sizeof(cm_hex)) == 0 && strlen(cm_hex) == 64, "Cubical Modal proves flat-box-http-fsm epoch 38001 with 64-hex proof");
+    SHE_TEST_ASSERT(she_cubical_modal_prove("nonkan-incoherent-paradox", 0ULL, cm_hex, sizeof(cm_hex)) != 0, "chaos: Cubical Modal blocks nonkan/incoherent modality or epoch=0");
 }
 
 int main(void) {

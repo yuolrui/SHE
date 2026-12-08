@@ -1684,6 +1684,102 @@ const PRESETS = [
     desc: 'Certifies omega-fsm-induct fixed point at ordinal epoch 36001.',
   },
   {
+    name: 'MERA Router (/mera-router-status)',
+    category: 'Phase 37',
+    method: 'GET',
+    path: '/mera-router-status?json=1',
+    headers: {},
+    desc: 'Inspects MERA multi-scale entanglement renormalization optical tensors.',
+  },
+  {
+    name: 'Renorm MERA (/mera-router/renormalize)',
+    category: 'Phase 37',
+    method: 'GET',
+    path: '/mera-router/renormalize?tensor=mera-ads-eu-01&depth=16',
+    headers: {},
+    desc: 'Renormalizes mera-ads-eu-01 holographic tensor at scale depth 16.',
+  },
+  {
+    name: 'Schwinger Amp (/schwinger-amp-status)',
+    category: 'Phase 37',
+    method: 'GET',
+    path: '/schwinger-amp-status?json=1',
+    headers: {},
+    desc: 'Inspects Schwinger-pair QED vacuum optical amplifier cavities.',
+  },
+  {
+    name: 'Amplify QED (/schwinger-amp/amplify)',
+    category: 'Phase 37',
+    method: 'GET',
+    path: '/schwinger-amp/amplify?cavity=1&field=2400',
+    headers: {},
+    desc: 'Amplifies QED vacuum cavity 1 at 2400 kV/m bounded field.',
+  },
+  {
+    name: 'Martin-Lof (/martinlof-kernel-status)',
+    category: 'Phase 37',
+    method: 'GET',
+    path: '/martinlof-kernel-status?json=1',
+    headers: {},
+    desc: 'Inspects constructive Martin-Lof dependent type kernel judgments.',
+  },
+  {
+    name: 'Check Type (/martinlof-kernel/check)',
+    category: 'Phase 37',
+    method: 'GET',
+    path: '/martinlof-kernel/check?term=pi-type-http-fsm&epoch=37001',
+    headers: {},
+    desc: 'Checks pi-type-http-fsm judgment at universe epoch 37001.',
+  },
+  {
+    name: 'TQFT Cobordism (/tqft-cobordism-status)',
+    category: 'Phase 38',
+    method: 'GET',
+    path: '/tqft-cobordism-status?json=1',
+    headers: {},
+    desc: 'Inspects Atiyah-Segal TQFT cobordism HTTP stitching manifolds.',
+  },
+  {
+    name: 'Glue Cobordism (/tqft-cobordism/glue)',
+    category: 'Phase 38',
+    method: 'GET',
+    path: '/tqft-cobordism/glue?manifold=atiyah-segal-g2-eu&genus=4',
+    headers: {},
+    desc: 'Glues atiyah-segal-g2-eu cobordism manifold at genus 4.',
+  },
+  {
+    name: 'Symplectic (/symplectic-noether-status)',
+    category: 'Phase 38',
+    method: 'GET',
+    path: '/symplectic-noether-status?json=1',
+    headers: {},
+    desc: 'Inspects Noether-conserved symplectic phase-space zero-loss orbits.',
+  },
+  {
+    name: 'Conserve Flow (/symplectic-noether/conserve)',
+    category: 'Phase 38',
+    method: 'GET',
+    path: '/symplectic-noether/conserve?dim=6&quanta=4096',
+    headers: {},
+    desc: 'Enforces Liouville invariant on dim-6 manifold with 4096 flux quanta.',
+  },
+  {
+    name: 'Cubical Modal (/cubical-modal-status)',
+    category: 'Phase 38',
+    method: 'GET',
+    path: '/cubical-modal-status?json=1',
+    headers: {},
+    desc: 'Inspects Modal HoTT cubical coherence dataplane judgments.',
+  },
+  {
+    name: 'Prove Modal (/cubical-modal/prove)',
+    category: 'Phase 38',
+    method: 'GET',
+    path: '/cubical-modal/prove?modality=flat-box-http-fsm&epoch=38001',
+    headers: {},
+    desc: 'Proves flat-box-http-fsm cubical Kan coherence at epoch 38001.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -1974,7 +2070,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 36)
+            SHE Production Engine Presets (Phases 1 - 38)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>
