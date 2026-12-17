@@ -54,6 +54,34 @@ void she_security_free(she_security_t *sec) {
     free(sec);
 }
 
+static void she_security_evict_stale(she_security_t *sec, time_t now) {
+    for (int i = 0; i < SHE_RATE_LIMIT_BUCKET_SIZE; i++) {
+        she_rate_entry_t **pp = &sec->rate_buckets[i];
+        while (*pp) {
+            she_rate_entry_t *cur = *pp;
+            if (difftime(now, cur->last_update) > 60.0) {
+                *pp = cur->next;
+                free(cur);
+                if (sec->total_rate_entries > 0) sec->total_rate_entries--;
+            } else {
+                pp = &cur->next;
+            }
+        }
+    }
+    /* If still at capacity, evict head of first non-empty bucket */
+    if (sec->total_rate_entries >= SHE_RATE_LIMIT_MAX_ENTRIES) {
+        for (int i = 0; i < SHE_RATE_LIMIT_BUCKET_SIZE; i++) {
+            she_rate_entry_t *head = sec->rate_buckets[i];
+            if (head) {
+                sec->rate_buckets[i] = head->next;
+                free(head);
+                if (sec->total_rate_entries > 0) sec->total_rate_entries--;
+                break;
+            }
+        }
+    }
+}
+
 int she_security_check_rate_limit(she_security_t *sec, const char *client_ip) {
     if (!sec || !sec->config.enable_rate_limit || !client_ip || !*client_ip) {
         return 1; /* Allowed */
@@ -71,6 +99,9 @@ int she_security_check_rate_limit(she_security_t *sec, const char *client_ip) {
     }
     
     if (!entry) {
+        if (sec->total_rate_entries >= SHE_RATE_LIMIT_MAX_ENTRIES) {
+            she_security_evict_stale(sec, now);
+        }
         entry = (she_rate_entry_t *)calloc(1, sizeof(she_rate_entry_t));
         if (!entry) return 1; /* Allow on OOM */
         strncpy(entry->ip, client_ip, sizeof(entry->ip) - 1);
@@ -79,6 +110,7 @@ int she_security_check_rate_limit(she_security_t *sec, const char *client_ip) {
         entry->violations = 0;
         entry->next = sec->rate_buckets[bucket];
         sec->rate_buckets[bucket] = entry;
+        sec->total_rate_entries++;
     }
     
     /* Token bucket replenishment */
@@ -126,15 +158,22 @@ int she_security_validate_host(she_security_t *sec, const char *host) {
 int she_security_validate_uri(const char *uri) {
     if (!uri || !*uri) return 0;
     
-    /* Null byte injection in URL encoding */
-    if (strstr(uri, "%00") != NULL || strstr(uri, "%0D") != NULL || strstr(uri, "%0A") != NULL) {
+    /* Null byte or CRLF injection in URL encoding */
+    if (strstr(uri, "%00") != NULL || strstr(uri, "%0D") != NULL || strstr(uri, "%0d") != NULL ||
+        strstr(uri, "%0A") != NULL || strstr(uri, "%0a") != NULL) {
         return 0;
     }
     
-    /* Double dot traversal escape attempt */
-    if (strstr(uri, "/../") != NULL || strstr(uri, "\\..\\") != NULL ||
-        strstr(uri, "/..") != NULL || strstr(uri, "..\\") != NULL) {
-        return 0;
+    /* Segment-accurate dot-dot traversal check (allows valid names like /..foo) */
+    const char *p = uri;
+    while (*p && *p != '?' && *p != '#') {
+        if (*p == '/' || *p == '\\') {
+            if (p[1] == '.' && p[2] == '.' &&
+                (p[3] == '/' || p[3] == '\\' || p[3] == '\0' || p[3] == '?' || p[3] == '#')) {
+                return 0;
+            }
+        }
+        p++;
     }
     
     return 1;
@@ -146,9 +185,12 @@ int she_security_check_smuggling(const she_connection_t *con) {
     const char *te = she_http_request_get_header(&con->request, "Transfer-Encoding");
     const char *cl = she_http_request_get_header(&con->request, "Content-Length");
     
-    /* RFC 7230: Request must not contain both TE and CL */
-    if (te && cl) {
-        return -1; /* Smuggling risk detected */
+    /* Reject any Transfer-Encoding (chunked request bodies are unsupported) and any TE+CL conflict */
+    if (te != NULL) {
+        return -1;
+    }
+    if (cl != NULL && *cl == '\0') {
+        return -1;
     }
     
     return 0;

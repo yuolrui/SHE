@@ -3,6 +3,7 @@
 #include <string.h>
 #include <inttypes.h>
 #include <time.h>
+#include <openssl/rand.h>
 #include "modules/mod_qkd.h"
 #include "core/she_server.h"
 #include "core/she_connection.h"
@@ -61,9 +62,9 @@ int she_qkd_consume_key(size_t key_bytes, uint8_t *out_key) {
     g_qkd_engine.key_pool_available_bytes -= (uint32_t)key_bytes;
     g_qkd_engine.total_consumed_keys_bits += ((uint64_t)key_bytes * 8);
     
-    /* Generate deterministic cryptographic pseudo-quantum bytes for token */
-    for (size_t i = 0; i < key_bytes; i++) {
-        out_key[i] = (uint8_t)(0x9C ^ (i * 31 + (size_t)rand()));
+    /* Generate cryptographic random bytes via OpenSSL CSPRNG for simulated QKD token */
+    if (RAND_bytes(out_key, (int)key_bytes) != 1) {
+        return -1;
     }
     
     return 0;
@@ -117,11 +118,12 @@ static she_handler_t she_qkd_handle_subrequest_start(she_server_t *srv, she_conn
         int body_len = snprintf(body, sizeof(body),
             "{\n"
             "  \"status\": \"quantum_key_consumed\",\n"
+            "  \"simulated\": true,\n"
             "  \"station\": \"%s\",\n"
             "  \"key_bits\": %u,\n"
             "  \"key_bytes\": %u,\n"
             "  \"quantum_entropy_token\": \"%s\",\n"
-            "  \"protocol\": \"BB84 Single-Photon Polarization\",\n"
+            "  \"protocol\": \"BB84 Single-Photon Polarization (Simulated Telemetry)\",\n"
             "  \"entropy_pool_remaining_bytes\": %u,\n"
             "  \"qber_verification\": \"2.35%% (Eavesdropping Free, Threshold 11.0%%)\",\n"
             "  \"information_theoretic_security\": true\n"

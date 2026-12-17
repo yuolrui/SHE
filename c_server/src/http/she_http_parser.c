@@ -41,6 +41,7 @@ void she_http_request_reset(she_http_request_t *req) {
     she_buffer_reset(req->vhost_docroot);
     
     req->has_range = 0;
+    req->invalid_range = 0;
     req->range_start = 0;
     req->range_end = -1;
     req->content_length = -1;
@@ -143,23 +144,65 @@ static int sanitize_path(const char *raw, size_t raw_len, she_buffer_t *out) {
     return 0;
 }
 
+static int parse_nonneg_ll(const char *s, size_t len, long long *out) {
+    if (!s || len == 0 || !out) return -1;
+    unsigned long long acc = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        unsigned long long d = (unsigned long long)(s[i] - '0');
+        if (acc > ((unsigned long long)9223372036854775807LL - d) / 10ULL) return -1;
+        acc = acc * 10ULL + d;
+    }
+    *out = (long long)acc;
+    return 0;
+}
+
 static void parse_range_header(she_http_request_t *req, const char *val) {
     if (!val) return;
     while (*val == ' ') val++;
     if (strncasecmp(val, "bytes=", 6) != 0) return;
     val += 6;
-    
-    char *dash = strchr(val, '-');
-    if (!dash) return;
-    
+    while (*val == ' ') val++;
+
     req->has_range = 1;
+    req->invalid_range = 0;
+
+    const char *dash = strchr(val, '-');
+    if (!dash || strchr(dash + 1, '-') != NULL || strchr(val, ',') != NULL) {
+        req->invalid_range = 1;
+        return;
+    }
+
     if (dash == val) {
+        /* Suffix range: bytes=-N */
+        long long suffix_len = 0;
+        const char *end_str = dash + 1;
+        size_t slen = strlen(end_str);
+        while (slen > 0 && (end_str[slen - 1] == ' ' || end_str[slen - 1] == '\t')) slen--;
+        if (parse_nonneg_ll(end_str, slen, &suffix_len) != 0 || suffix_len <= 0) {
+            req->invalid_range = 1;
+            return;
+        }
         req->range_start = -1;
-        req->range_end = atoll(dash + 1);
+        req->range_end = (off_t)suffix_len;
     } else {
-        req->range_start = atoll(val);
-        if (*(dash + 1) != '\0') {
-            req->range_end = atoll(dash + 1);
+        long long start_v = 0;
+        size_t start_len = (size_t)(dash - val);
+        if (parse_nonneg_ll(val, start_len, &start_v) != 0) {
+            req->invalid_range = 1;
+            return;
+        }
+        req->range_start = (off_t)start_v;
+        const char *end_str = dash + 1;
+        size_t end_len = strlen(end_str);
+        while (end_len > 0 && (end_str[end_len - 1] == ' ' || end_str[end_len - 1] == '\t')) end_len--;
+        if (end_len > 0) {
+            long long end_v = 0;
+            if (parse_nonneg_ll(end_str, end_len, &end_v) != 0 || end_v < start_v) {
+                req->invalid_range = 1;
+                return;
+            }
+            req->range_end = (off_t)end_v;
         } else {
             req->range_end = -1;
         }
@@ -280,42 +323,51 @@ int she_http_request_parse(she_http_request_t *req, const char *raw_data, size_t
             continue;
         }
         
-        if (req->header_count < SHE_MAX_HTTP_HEADERS) {
-            size_t key_len = colon - p;
-            const char *val_start = colon + 1;
-            while (val_start < h_end && (*val_start == ' ' || *val_start == '\t')) {
-                val_start++;
+        if (req->header_count >= SHE_MAX_HTTP_HEADERS) {
+            return -3; /* 431 Request Header Fields Too Large */
+        }
+
+        size_t key_len = colon - p;
+        const char *val_start = colon + 1;
+        while (val_start < h_end && (*val_start == ' ' || *val_start == '\t')) {
+            val_start++;
+        }
+        const char *val_end = h_end;
+        if (val_end > val_start && *(val_end - 1) == '\r') val_end--;
+        while (val_end > val_start && (*(val_end - 1) == ' ' || *(val_end - 1) == '\t')) {
+            val_end--;
+        }
+        
+        she_http_header_t *hdr = &req->headers[req->header_count++];
+        she_buffer_copy_string_len(hdr->key, p, key_len);
+        she_buffer_copy_string_len(hdr->value, val_start, val_end - val_start);
+        
+        const char *k = she_buffer_cstr(hdr->key);
+        const char *v = she_buffer_cstr(hdr->value);
+        
+        if (strcasecmp(k, "Connection") == 0) {
+            if (strcasecmp(v, "keep-alive") == 0) {
+                req->keep_alive = 1;
+            } else if (strcasecmp(v, "close") == 0) {
+                req->keep_alive = 0;
             }
-            const char *val_end = h_end;
-            if (val_end > val_start && *(val_end - 1) == '\r') val_end--;
-            while (val_end > val_start && (*(val_end - 1) == ' ' || *(val_end - 1) == '\t')) {
-                val_end--;
+        } else if (strcasecmp(k, "Host") == 0) {
+            she_buffer_copy_string(req->host, v);
+        } else if (strcasecmp(k, "Content-Length") == 0) {
+            long long cl_val = 0;
+            if (parse_nonneg_ll(v, strlen(v), &cl_val) != 0) {
+                return -1;
             }
-            
-            she_http_header_t *hdr = &req->headers[req->header_count++];
-            she_buffer_copy_string_len(hdr->key, p, key_len);
-            she_buffer_copy_string_len(hdr->value, val_start, val_end - val_start);
-            
-            const char *k = she_buffer_cstr(hdr->key);
-            const char *v = she_buffer_cstr(hdr->value);
-            
-            if (strcasecmp(k, "Connection") == 0) {
-                if (strcasecmp(v, "keep-alive") == 0) {
-                    req->keep_alive = 1;
-                } else if (strcasecmp(v, "close") == 0) {
-                    req->keep_alive = 0;
-                }
-            } else if (strcasecmp(k, "Host") == 0) {
-                she_buffer_copy_string(req->host, v);
-            } else if (strcasecmp(k, "Content-Length") == 0) {
-                req->content_length = atoll(v);
-            } else if (strcasecmp(k, "If-Modified-Since") == 0) {
-                she_buffer_copy_string(req->if_modified_since, v);
-            } else if (strcasecmp(k, "Range") == 0) {
-                parse_range_header(req, v);
-            } else if (strcasecmp(k, "Authorization") == 0) {
-                she_buffer_copy_string(req->authorization, v);
+            if (req->content_length >= 0 && req->content_length != (off_t)cl_val) {
+                return -1; /* Conflicting duplicate Content-Length */
             }
+            req->content_length = (off_t)cl_val;
+        } else if (strcasecmp(k, "If-Modified-Since") == 0) {
+            she_buffer_copy_string(req->if_modified_since, v);
+        } else if (strcasecmp(k, "Range") == 0) {
+            parse_range_header(req, v);
+        } else if (strcasecmp(k, "Authorization") == 0) {
+            she_buffer_copy_string(req->authorization, v);
         }
         p = h_end + 1;
     }

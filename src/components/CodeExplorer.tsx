@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { FileCode, Folder, Copy, Check, Download, Search, Terminal, Info } from 'lucide-react';
+import { downloadCServerArchive } from '../lib/studioAuth';
 
 interface FileData {
   path: string;
@@ -369,13 +370,14 @@ export const CodeExplorer: React.FC = () => {
             {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-slate-400" />}
             <span>{copied ? 'Copied' : 'Copy File'}</span>
           </button>
-          <a
-            href="/api/c-server/download"
+          <button
+            type="button"
+            onClick={() => downloadCServerArchive()}
             className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded-md transition-colors shadow-sm"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Download C Code (.tar.gz)</span>
-          </a>
+          </button>
         </div>
       </div>
 

@@ -1,5 +1,12 @@
-import React from 'react';
-import { ShieldCheck, Download, RotateCw } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { ShieldCheck, Download, RotateCw, Lock, Unlock } from 'lucide-react';
+import {
+  downloadCServerArchive,
+  getStudioAuthSnapshot,
+  logoutStudioSession,
+  openStudioAuthModal,
+  subscribeStudioAuth,
+} from '../lib/studioAuth';
 
 interface HeaderProps {
   activeTab: string;
@@ -16,6 +23,12 @@ export const Header: React.FC<HeaderProps> = ({
   onCompile,
   isCompiling,
 }) => {
+  const [authSnap, setAuthSnap] = useState(getStudioAuthSnapshot);
+
+  useEffect(() => {
+    return subscribeStudioAuth(() => setAuthSnap(getStudioAuthSnapshot()));
+  }, []);
+
   const navTabs = [
     { id: 'overview', label: 'Architecture' },
     { id: 'code', label: 'Code Explorer' },
@@ -27,7 +40,7 @@ export const Header: React.FC<HeaderProps> = ({
   ];
 
   const handleDownload = () => {
-    window.location.href = '/api/c-server/download';
+    downloadCServerArchive();
   };
 
   return (
@@ -78,6 +91,37 @@ export const Header: React.FC<HeaderProps> = ({
           <span className={`w-2 h-2 rounded-full ${isRunning ? 'bg-emerald-400' : 'bg-rose-400'}`} />
           <span>{isRunning ? 'Port 8899 Active' : 'Stopped'}</span>
         </div>
+
+        <button
+          onClick={() =>
+            authSnap.status.authenticated
+              ? logoutStudioSession()
+              : openStudioAuthModal()
+          }
+          title={
+            authSnap.status.authenticated
+              ? 'Studio session unlocked (click to lock)'
+              : 'Unlock Studio control plane'
+          }
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono rounded-md border transition-colors whitespace-nowrap ${
+            authSnap.status.authenticated
+              ? 'bg-emerald-950/50 text-emerald-300 border-emerald-800/70 hover:bg-emerald-950'
+              : 'bg-amber-950/40 text-amber-300 border-amber-800/70 hover:bg-amber-950/60'
+          }`}
+        >
+          {authSnap.status.authenticated ? (
+            <Unlock className="w-3.5 h-3.5" />
+          ) : (
+            <Lock className="w-3.5 h-3.5" />
+          )}
+          <span>
+            {authSnap.status.authenticated
+              ? 'Unlocked'
+              : authSnap.status.configured
+              ? 'Unlock Studio'
+              : 'Set Passcode'}
+          </span>
+        </button>
 
         <button
           onClick={onCompile}

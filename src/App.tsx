@@ -7,6 +7,8 @@ import { BenchmarkLab } from './components/BenchmarkLab';
 import { RoadmapView } from './components/RoadmapView';
 import { PluginsView } from './components/PluginsView';
 import { TelemetryDashboard } from './components/TelemetryDashboard';
+import { StudioAuthModal } from './components/StudioAuthModal';
+import { openStudioAuthModal, refreshStudioAuthStatus, studioFetch } from './lib/studioAuth';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<string>('overview');
@@ -29,6 +31,7 @@ export default function App() {
   };
 
   useEffect(() => {
+    refreshStudioAuthStatus();
     fetchStatus();
     const interval = setInterval(fetchStatus, 4000);
     return () => clearInterval(interval);
@@ -37,7 +40,11 @@ export default function App() {
   const handleCompile = async () => {
     setIsCompiling(true);
     try {
-      await fetch('/api/c-server/compile', { method: 'POST' });
+      const res = await studioFetch('/api/c-server/compile', { method: 'POST' });
+      if (res.status === 401) {
+        openStudioAuthModal('Unlock the Studio control plane to recompile the C11 engine.');
+        return;
+      }
       fetchStatus();
     } catch (err) {
       console.error('Compilation error:', err);
@@ -55,6 +62,8 @@ export default function App() {
         onCompile={handleCompile}
         isCompiling={isCompiling}
       />
+
+      <StudioAuthModal />
 
       <main className="flex-1">
         {activeTab === 'overview' && <ArchitectureView />}

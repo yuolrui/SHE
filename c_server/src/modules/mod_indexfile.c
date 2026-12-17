@@ -33,11 +33,12 @@ static she_handler_t mod_indexfile_subrequest_start(she_server_t *srv, she_conne
     int has_slash = (dlen > 0 && full_path[dlen - 1] == '/');
     
     for (int i = 0; default_index_files[i] != NULL; i++) {
-        char try_path[2048];
-        if (has_slash) {
-            snprintf(try_path, sizeof(try_path), "%s%s", full_path, default_index_files[i]);
-        } else {
-            snprintf(try_path, sizeof(try_path), "%s/%s", full_path, default_index_files[i]);
+        char try_path[2112];
+        int written = has_slash
+            ? snprintf(try_path, sizeof(try_path), "%s%s", full_path, default_index_files[i])
+            : snprintf(try_path, sizeof(try_path), "%s/%s", full_path, default_index_files[i]);
+        if (written < 0 || (size_t)written >= sizeof(try_path)) {
+            continue;
         }
         
         struct stat idx_st;

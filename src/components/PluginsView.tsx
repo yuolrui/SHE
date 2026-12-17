@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { Layers, ShieldCheck, FileText, CheckCircle2, RefreshCw, Settings, Save, Lock, Globe, Terminal } from 'lucide-react';
+import { Layers, ShieldCheck, FileText, CheckCircle2, RefreshCw, Settings, Save, Lock } from 'lucide-react';
+import { openStudioAuthModal, studioFetch } from '../lib/studioAuth';
 
 interface PluginInfo {
   name: string;
@@ -7,12 +8,16 @@ interface PluginInfo {
   hooks: string[];
   desc: string;
   active: boolean;
+  tier?: 'core' | 'simulated';
+  simulated?: boolean;
 }
 
 export const PluginsView: React.FC = () => {
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+  const [tierFilter, setTierFilter] = useState<'all' | 'core' | 'simulated'>('all');
   const [accessLogs, setAccessLogs] = useState<string[]>([]);
   const [confContent, setConfContent] = useState<string>('');
+  const [requiresAuth, setRequiresAuth] = useState<boolean>(false);
   const [isSavingConf, setIsSavingConf] = useState<boolean>(false);
   const [confSavedMessage, setConfSavedMessage] = useState<string | null>(null);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
@@ -21,13 +26,18 @@ export const PluginsView: React.FC = () => {
     try {
       const [pluginsRes, logsRes, confRes] = await Promise.all([
         fetch('/api/c-server/plugins'),
-        fetch('/api/c-server/logs/access'),
-        fetch('/api/c-server/config'),
+        studioFetch('/api/c-server/logs/access'),
+        studioFetch('/api/c-server/config'),
       ]);
 
       if (pluginsRes.ok) {
         const pData = await pluginsRes.json();
         if (pData.plugins) setPlugins(pData.plugins);
+      }
+      if (logsRes.status === 401 || confRes.status === 401) {
+        setRequiresAuth(true);
+      } else {
+        setRequiresAuth(false);
       }
       if (logsRes.ok) {
         const lData = await logsRes.json();
@@ -53,11 +63,15 @@ export const PluginsView: React.FC = () => {
     setIsSavingConf(true);
     setConfSavedMessage(null);
     try {
-      const res = await fetch('/api/c-server/config', {
+      const res = await studioFetch('/api/c-server/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: confContent }),
       });
+      if (res.status === 401) {
+        openStudioAuthModal('Unlock the Studio control plane to update she.conf.');
+        return;
+      }
       if (res.ok) {
         setConfSavedMessage('Configuration saved to c_server/she.conf successfully!');
         setTimeout(() => setConfSavedMessage(null), 3000);
@@ -69,91 +83,59 @@ export const PluginsView: React.FC = () => {
     }
   };
 
+  const filteredPlugins = plugins.filter((p) => {
+    if (tierFilter === 'all') return true;
+    return (p.tier || (p.simulated ? 'simulated' : 'core')) === tierFilter;
+  });
+
+  const coreCount = plugins.filter((p) => p.tier === 'core').length;
+  const simulatedCount = plugins.length - coreCount;
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
       {/* Intro Header */}
-      <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-6">
-        <div className="flex items-center gap-2 text-xs text-slate-400 font-mono mb-2">
-          <span className="text-emerald-400 font-bold">SHE: Phase 41 Active</span>
+      <div className="bg-slate-900/60 border border-slate-800 rounded-xl p-6 space-y-3">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 font-mono">
+          <span className="text-emerald-400 font-bold">Modular she_plugin_t Subsystem</span>
           <span aria-hidden="true">·</span>
-          <span>Modular she_plugin_t Subsystem</span>
+          <span>{coreCount} Core Engine Modules</span>
           <span aria-hidden="true">·</span>
-          <span>122 Active Modular Plugins</span>
+          <span>{simulatedCount} Simulated Telemetry Modules</span>
         </div>
         <h2 className="text-xl font-bold text-white tracking-tight">
           SHE Modular Pipeline & Configuration Workbench
         </h2>
-        <p className="text-xs text-slate-300 leading-relaxed max-w-3xl mt-1">
-          SHE&apos;s modular architecture decouples high-level HTTP features into isolated plugins that hook into URI cleaning,
-          subrequest evaluation, and response finalization. Built-in modules include <code className="text-emerald-300">she_security</code>,{' '}
-          <code className="text-emerald-300">mod_derived_stack</code>, <code className="text-emerald-300">mod_keldysh_buf</code>,{' '}
-          <code className="text-emerald-300">mod_synthetic_diff</code>, <code className="text-emerald-300">mod_operad_router</code>, <code className="text-emerald-300">mod_hawking_page</code>,{' '}
-          <code className="text-emerald-300">mod_directed_univ</code>, <code className="text-emerald-300">mod_segal_space</code>, <code className="text-emerald-300">mod_landauer_buf</code>,{' '}
-          <code className="text-emerald-300">mod_bisim_guard</code>, <code className="text-emerald-300">mod_tqft_cobordism</code>, <code className="text-emerald-300">mod_symplectic_noether</code>,{' '}
-          <code className="text-emerald-300">mod_cubical_modal</code>, <code className="text-emerald-300">mod_mera_router</code>, <code className="text-emerald-300">mod_schwinger_amp</code>,{' '}
-          <code className="text-emerald-300">mod_martinlof_kernel</code>, <code className="text-emerald-300">mod_string_net</code>, <code className="text-emerald-300">mod_bekenstein_buf</code>,{' '}
-          <code className="text-emerald-300">mod_omega_prover</code>, <code className="text-emerald-300">mod_yang_mills</code>,{' '}
-          <code className="text-emerald-300">mod_casimir_switch</code>,{' '}
-          <code className="text-emerald-300">mod_topos_ledger</code>, <code className="text-emerald-300">mod_floquet_qec</code>,{' '}
-          <code className="text-emerald-300">mod_kramers_shaper</code>,{' '}
-          <code className="text-emerald-300">mod_hott_kernel</code>, <code className="text-emerald-300">mod_anyon_braid</code>,{' '}
-          <code className="text-emerald-300">mod_holographic_mirror</code>, <code className="text-emerald-300">mod_lean_prover</code>,{' '}
-          <code className="text-emerald-300">mod_pulsar_clock</code>,{' '}
-          <code className="text-emerald-300">mod_vacuum_tdm</code>, <code className="text-emerald-300">mod_causal_cone</code>,{' '}
-          <code className="text-emerald-300">mod_neutrino_ledger</code>, <code className="text-emerald-300">mod_rtl_equiv</code>,{' '}
-          <code className="text-emerald-300">mod_cryo_switch</code>, <code className="text-emerald-300">mod_lagrange_relay</code>,{' '}
-          <code className="text-emerald-300">mod_orbital_cluster</code>, <code className="text-emerald-300">mod_microcode_evolve</code>,{' '}
-          <code className="text-emerald-300">mod_bio_quorum</code>, <code className="text-emerald-300">mod_photonic_sched</code>,{' '}
-          <code className="text-emerald-300">mod_verifiable_ai</code>, <code className="text-emerald-300">mod_zk_optical</code>,{' '}
-          <code className="text-emerald-300">mod_sovereign_migrate</code>,{' '}
-          <code className="text-emerald-300">mod_thermal_guard</code>, <code className="text-emerald-300">mod_photonic_hv</code>,{' '}
-          <code className="text-emerald-300">mod_threshold_bft</code>,{' '}
-          <code className="text-emerald-300">mod_carbon_sla</code>, <code className="text-emerald-300">mod_photonic_allreduce</code>,{' '}
-          <code className="text-emerald-300">mod_tee_ledger</code>,{' '}
-          <code className="text-emerald-300">mod_chaos_governor</code>, <code className="text-emerald-300">mod_cxl_rdma</code>,{' '}
-          <code className="text-emerald-300">mod_orbital_qkd</code>,{' '}
-          <code className="text-emerald-300">mod_policy_synth</code>, <code className="text-emerald-300">mod_cxl_fabric</code>,{' '}
-          <code className="text-emerald-300">mod_orbital_mesh</code>, <code className="text-emerald-300">mod_mpc_telemetry</code>,{' '}
-          <code className="text-emerald-300">mod_mldsa_mesh</code>, <code className="text-emerald-300">mod_rdma_snap</code>,{' '}
-          <code className="text-emerald-300">mod_neuro_edge</code>, <code className="text-emerald-300">mod_keyvault</code>,{' '}
-          <code className="text-emerald-300">mod_federation</code>, <code className="text-emerald-300">mod_replay</code>,{' '}
-          <code className="text-emerald-300">mod_formal_fsm</code>, <code className="text-emerald-300">mod_dpu_offload</code>,{' '}
-          <code className="text-emerald-300">mod_zk_attest</code>,{' '}
-          <code className="text-emerald-300">mod_rdma</code>, <code className="text-emerald-300">mod_io_uring</code>,{' '}
-          <code className="text-emerald-300">mod_xds</code>, <code className="text-emerald-300">mod_profiler</code>,{' '}
-          <code className="text-emerald-300">mod_proxy_pool</code>, <code className="text-emerald-300">mod_mtls</code>,{' '}
-          <code className="text-emerald-300">mod_cloud_mesh</code>, <code className="text-emerald-300">mod_self_heal</code>,{' '}
-          <code className="text-emerald-300">mod_sandbox</code>, <code className="text-emerald-300">mod_metrics</code>,{' '}
-          <code className="text-emerald-300">mod_waveguide</code>, <code className="text-emerald-300">mod_dtn_bundle</code>,{' '}
-          <code className="text-emerald-300">mod_planetary_grid</code>, <code className="text-emerald-300">mod_qkd</code>,{' '}
-          <code className="text-emerald-300">mod_nanocore</code>, <code className="text-emerald-300">mod_neural_routing</code>,{' '}
-          <code className="text-emerald-300">mod_pqc</code>, <code className="text-emerald-300">mod_http4</code>,{' '}
-          <code className="text-emerald-300">mod_terabit_fabric</code>, <code className="text-emerald-300">mod_dpdk</code>,{' '}
-          <code className="text-emerald-300">mod_tc_flower</code>, <code className="text-emerald-300">mod_hw_mesh</code>,{' '}
-          <code className="text-emerald-300">mod_ai_gateway</code>, <code className="text-emerald-300">mod_raft</code>,{' '}
-          <code className="text-emerald-300">mod_otel</code>, <code className="text-emerald-300">mod_grpc</code>,{' '}
-          <code className="text-emerald-300">mod_quic</code>, <code className="text-emerald-300">mod_wireguard</code>,{' '}
-          <code className="text-emerald-300">mod_wasm</code>, <code className="text-emerald-300">mod_ebpf</code>,{' '}
-          <code className="text-emerald-300">mod_acme</code>, <code className="text-emerald-300">mod_ssl</code>,{' '}
-          <code className="text-emerald-300">mod_http2</code>, <code className="text-emerald-300">mod_websocket</code>,{' '}
-          <code className="text-emerald-300">mod_proxy</code>, <code className="text-emerald-300">mod_deflate</code>,{' '}
-          <code className="text-emerald-300">mod_rewrite</code>, <code className="text-emerald-300">mod_auth</code>,{' '}
-          <code className="text-emerald-300">mod_vhost</code>, <code className="text-emerald-300">mod_fastcgi</code>,{' '}
-          <code className="text-emerald-300">mod_status</code>, <code className="text-emerald-300">mod_indexfile</code>,{' '}
-          <code className="text-emerald-300">mod_dirlisting</code>, and <code className="text-emerald-300">mod_accesslog</code>.
+        <p className="text-xs text-slate-300 leading-relaxed max-w-3xl">
+          Core HTTP/1.1 request handling, security enforcement, VHosts, compression, and access logging run on the C11 event loop,
+          while extended research and hardware-offload prototypes expose deterministic simulated telemetry endpoints.
         </p>
       </div>
 
       {/* Active Modules Grid */}
       <div className="space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-sm font-bold text-white uppercase tracking-wider">Registered Active Modules</h3>
-          <span className="text-xs text-slate-400 font-mono">{plugins.length} Subsystems Initialized</span>
+          <div className="flex items-center gap-2">
+            {(['all', 'core', 'simulated'] as const).map((tier) => (
+              <button
+                key={tier}
+                onClick={() => setTierFilter(tier)}
+                className={`px-2.5 py-1 text-xs font-mono rounded border transition-colors ${
+                  tierFilter === tier
+                    ? 'bg-emerald-950/60 text-emerald-300 border-emerald-700'
+                    : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                }`}
+              >
+                {tier === 'all' ? `All (${plugins.length})` : tier === 'core' ? `Core (${coreCount})` : `Simulated (${simulatedCount})`}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {plugins.map((p) => {
+          {filteredPlugins.map((p) => {
             const isSecurityModule = p.name.includes('security') || p.name.includes('auth');
+            const isCore = p.tier === 'core';
             return (
               <div
                 key={p.name}
@@ -170,13 +152,21 @@ export const PluginsView: React.FC = () => {
                     </div>
                     <div>
                       <h4 className="text-sm font-bold text-white font-mono">{p.name}</h4>
-                      <span className="text-[11px] text-slate-400 font-mono">v{p.version} · Active</span>
+                      <span className="text-[11px] text-slate-400 font-mono">
+                        v{p.version} · {isCore ? 'Core Engine' : 'Simulated Prototype'}
+                      </span>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 text-xs text-emerald-400 font-mono bg-emerald-950/60 border border-emerald-800/80 px-2 py-0.5 rounded">
+                  <div
+                    className={`flex items-center gap-1.5 text-xs font-mono px-2 py-0.5 rounded border ${
+                      isCore
+                        ? 'text-emerald-400 bg-emerald-950/60 border-emerald-800/80'
+                        : 'text-amber-300 bg-amber-950/40 border-amber-800/60'
+                    }`}
+                  >
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Hooked</span>
+                    <span>{isCore ? 'Core' : 'Simulated'}</span>
                   </div>
                 </div>
 
@@ -208,11 +198,20 @@ export const PluginsView: React.FC = () => {
             <Settings className="w-4 h-4 text-emerald-400" />
             <div>
               <span className="text-xs font-bold text-white font-mono">c_server/she.conf (Runtime Directives)</span>
-              <p className="text-[11px] text-slate-400">Controls bindings, rate limits, basic auth realms, and virtual hosts</p>
+              <p className="text-[11px] text-slate-400">Controls bindings, rate limits, auth realm path, and virtual hosts</p>
             </div>
           </div>
 
           <div className="flex items-center gap-3">
+            {requiresAuth && (
+              <button
+                onClick={() => openStudioAuthModal('Unlock the Studio control plane to view/edit config and access logs.')}
+                className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono text-amber-300 bg-amber-950/50 border border-amber-800/70 rounded"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Unlock to Edit & View Logs</span>
+              </button>
+            )}
             {confSavedMessage && (
               <span className="text-xs text-emerald-400 font-mono flex items-center gap-1">
                 <CheckCircle2 className="w-3 h-3" />
@@ -234,8 +233,9 @@ export const PluginsView: React.FC = () => {
           <textarea
             value={confContent}
             onChange={(e) => setConfContent(e.target.value)}
+            placeholder={requiresAuth ? 'Unlock the Studio session above to inspect and edit she.conf.' : ''}
             rows={12}
-            className="w-full bg-slate-900/60 border border-slate-800 rounded-lg p-3 font-mono text-xs text-emerald-300 placeholder-slate-600 focus:outline-none focus:border-emerald-500 leading-relaxed"
+            className="w-full bg-slate-900/60 border border-slate-800 rounded-lg p-3 font-mono text-xs text-emerald-300 placeholder-slate-500 focus:outline-none focus:border-emerald-500 leading-relaxed"
           />
         </div>
       </div>

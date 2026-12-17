@@ -33,6 +33,7 @@ she_connection_t *she_connection_init(int client_fd, struct sockaddr_in *client_
     
     con->state = SHE_CON_STATE_CONNECT;
     con->state_timestamp = time(NULL);
+    con->request_start_time = con->state_timestamp;
     con->read_buf = she_buffer_init_size(4096);
     she_http_request_init(&con->request);
     
@@ -59,6 +60,16 @@ void she_connection_reset(she_connection_t *con) {
     she_buffer_reset(con->response_headers);
     she_chunkqueue_reset(con->write_queue);
     con->bytes_sent = 0;
+}
+
+static void she_connection_prepare_next_request(she_connection_t *con) {
+    if (!con) return;
+    she_http_request_reset(&con->request);
+    con->http_status = 0;
+    she_buffer_reset(con->response_headers);
+    she_chunkqueue_reset(con->write_queue);
+    con->bytes_sent = 0;
+    con->request_start_time = time(NULL);
 }
 
 void she_connection_free(she_connection_t *con) {
@@ -204,31 +215,50 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
             }
             
             case SHE_CON_STATE_REQUEST_START: {
-                she_connection_reset(con);
-                she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
+                she_connection_prepare_next_request(con);
                 con->state = SHE_CON_STATE_READ;
+                /* If pipelined bytes are already in read_buf, parse without blocking on epoll */
+                if (!she_buffer_is_empty(con->read_buf)) {
+                    break;
+                }
+                she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
                 done = 1;
                 break;
             }
             
             case SHE_CON_STATE_READ: {
-                char buf[SHE_READ_CHUNK_SIZE];
-                ssize_t bytes = recv(con->fd, buf, sizeof(buf), 0);
-                
-                if (bytes < 0) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                        done = 1;
+                if (she_buffer_is_empty(con->read_buf)) {
+                    char buf[SHE_READ_CHUNK_SIZE];
+                    ssize_t bytes = recv(con->fd, buf, sizeof(buf), 0);
+                    
+                    if (bytes < 0) {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            done = 1;
+                            break;
+                        }
+                        con->state = SHE_CON_STATE_ERROR;
+                        break;
+                    } else if (bytes == 0) {
+                        con->state = SHE_CON_STATE_CLOSE;
                         break;
                     }
-                    con->state = SHE_CON_STATE_ERROR;
-                    break;
-                } else if (bytes == 0) {
-                    con->state = SHE_CON_STATE_CLOSE;
-                    break;
+                    
+                    srv->stats.bytes_read += bytes;
+                    she_buffer_append_string_len(con->read_buf, buf, (size_t)bytes);
+                } else {
+                    /* Drain any additional available socket bytes without blocking if first parse incomplete */
+                    char buf[SHE_READ_CHUNK_SIZE];
+                    ssize_t bytes = recv(con->fd, buf, sizeof(buf), 0);
+                    if (bytes > 0) {
+                        srv->stats.bytes_read += bytes;
+                        she_buffer_append_string_len(con->read_buf, buf, (size_t)bytes);
+                    } else if (bytes == 0) {
+                        con->keep_alive = 0;
+                    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                        con->state = SHE_CON_STATE_ERROR;
+                        break;
+                    }
                 }
-                
-                srv->stats.bytes_read += bytes;
-                she_buffer_append_string_len(con->read_buf, buf, (size_t)bytes);
                 
                 size_t header_len = 0;
                 int parse_res = she_http_request_parse(&con->request, 
@@ -240,6 +270,20 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     srv->stats.total_requests++;
                     con->keep_alive = con->request.keep_alive && 
                                      (con->request_count < con->keep_alive_max_requests);
+
+                    /* Consume only this request's header bytes to preserve pipelined tail */
+                    if (con->request.content_length > 0) {
+                        size_t rem = she_buffer_len(con->read_buf) - header_len;
+                        if ((off_t)rem >= con->request.content_length) {
+                            she_buffer_consume(con->read_buf, header_len + (size_t)con->request.content_length);
+                        } else {
+                            /* Body not fully buffered yet; close after responding so keep-alive stays synchronized */
+                            she_buffer_consume(con->read_buf, header_len);
+                            con->keep_alive = 0;
+                        }
+                    } else {
+                        she_buffer_consume(con->read_buf, header_len);
+                    }
                     
                     /* 1. Security Check: Token-bucket IP Rate Limiting */
                     if (srv->security && !she_security_check_rate_limit(srv->security, con->client_ip)) {
@@ -283,6 +327,7 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     
                     con->state = SHE_CON_STATE_REQUEST_END;
                 } else if (parse_res == 0) {
+                    she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
                     done = 1;
                 } else if (parse_res == -1) {
                     she_generate_error_response(srv, con, 400);
@@ -330,6 +375,7 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                 
                 if (con->request.method != SHE_HTTP_METHOD_GET && 
                     con->request.method != SHE_HTTP_METHOD_HEAD) {
+                    con->keep_alive = 0;
                     she_generate_error_response(srv, con, 405);
                     she_update_stats_status(srv, 405);
                     con->state = SHE_CON_STATE_RESPONSE_START;
@@ -436,24 +482,39 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                 int is_range = 0;
                 
                 if (con->request.has_range) {
-                    if (con->request.range_start >= 0) {
+                    int range_bad = con->request.invalid_range || file_size <= 0;
+                    if (!range_bad && con->request.range_start >= 0) {
                         range_start = con->request.range_start;
                         if (range_start >= file_size) {
-                            close(file_fd);
-                            she_generate_error_response(srv, con, 416);
-                            she_update_stats_status(srv, 416);
-                            con->state = SHE_CON_STATE_RESPONSE_START;
-                            break;
-                        }
-                        if (con->request.range_end >= 0 && con->request.range_end < file_size) {
-                            range_len = con->request.range_end - range_start + 1;
+                            range_bad = 1;
+                        } else if (con->request.range_end >= 0) {
+                            if (con->request.range_end < range_start) {
+                                range_bad = 1;
+                            } else {
+                                off_t eff_end = (con->request.range_end < file_size)
+                                                ? con->request.range_end
+                                                : (file_size - 1);
+                                range_len = eff_end - range_start + 1;
+                            }
                         } else {
                             range_len = file_size - range_start;
                         }
-                    } else if (con->request.range_end > 0) {
-                        range_len = con->request.range_end;
-                        if (range_len > file_size) range_len = file_size;
-                        range_start = file_size - range_len;
+                    } else if (!range_bad) {
+                        if (con->request.range_end <= 0) {
+                            range_bad = 1;
+                        } else {
+                            range_len = con->request.range_end;
+                            if (range_len > file_size) range_len = file_size;
+                            range_start = file_size - range_len;
+                        }
+                    }
+
+                    if (range_bad || range_len <= 0) {
+                        close(file_fd);
+                        she_generate_error_response(srv, con, 416);
+                        she_update_stats_status(srv, 416);
+                        con->state = SHE_CON_STATE_RESPONSE_START;
+                        break;
                     }
                     is_range = 1;
                 }

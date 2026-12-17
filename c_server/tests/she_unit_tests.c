@@ -120,6 +120,10 @@ static void test_buffer_subsystem(void) {
     SHE_TEST_ASSERT(strcmp(she_buffer_cstr(b), "SHE-Phase13") == 0, "buffer string matches");
     SHE_TEST_ASSERT(she_buffer_len(b) == 11, "buffer length matches 11");
 
+    SHE_TEST_ASSERT(she_buffer_consume(b, 4) == 0, "consume 4 prefix bytes succeeds");
+    SHE_TEST_ASSERT(strcmp(she_buffer_cstr(b), "Phase13") == 0, "buffer retains unconsumed tail");
+    SHE_TEST_ASSERT(she_buffer_len(b) == 7, "buffer length updates after consume");
+
     she_buffer_reset(b);
     SHE_TEST_ASSERT(she_buffer_is_empty(b) == 1, "reset buffer is empty");
     she_buffer_free(b);
@@ -143,6 +147,34 @@ static void test_http_parser_and_sanitization(void) {
     rc = she_http_request_parse(&req, raw_trav, strlen(raw_trav), &hlen);
     SHE_TEST_ASSERT(rc == 1, "traversal request parses for sanitization");
     SHE_TEST_ASSERT(strstr(she_buffer_cstr(req.uri_path), "..") == NULL, "path traversal '..' stripped by sanitizer");
+
+    /* Strict Content-Length parsing rejects non-numeric input */
+    she_http_request_reset(&req);
+    const char *bad_cl = "POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n";
+    rc = she_http_request_parse(&req, bad_cl, strlen(bad_cl), &hlen);
+    SHE_TEST_ASSERT(rc == -1, "non-numeric Content-Length rejected with rc=-1");
+
+    /* Exceeding SHE_MAX_HTTP_HEADERS returns -3 (431) */
+    she_http_request_reset(&req);
+    char many_headers[4096];
+    size_t off = (size_t)snprintf(many_headers, sizeof(many_headers), "GET / HTTP/1.1\r\nHost: localhost\r\n");
+    for (int i = 0; i < SHE_MAX_HTTP_HEADERS + 2; i++) {
+        off += (size_t)snprintf(many_headers + off, sizeof(many_headers) - off, "X-H-%d: v\r\n", i);
+    }
+    snprintf(many_headers + off, sizeof(many_headers) - off, "\r\n");
+    rc = she_http_request_parse(&req, many_headers, strlen(many_headers), &hlen);
+    SHE_TEST_ASSERT(rc == -3, "excessive headers return -3 (431)");
+
+    /* Strict Range header checks */
+    she_http_request_reset(&req);
+    const char *rev_range = "GET /index.html HTTP/1.1\r\nHost: localhost\r\nRange: bytes=5-2\r\n\r\n";
+    rc = she_http_request_parse(&req, rev_range, strlen(rev_range), &hlen);
+    SHE_TEST_ASSERT(rc == 1 && req.invalid_range == 1, "reversed range bytes=5-2 sets invalid_range");
+
+    she_http_request_reset(&req);
+    const char *zero_suffix = "GET /index.html HTTP/1.1\r\nHost: localhost\r\nRange: bytes=-0\r\n\r\n";
+    rc = she_http_request_parse(&req, zero_suffix, strlen(zero_suffix), &hlen);
+    SHE_TEST_ASSERT(rc == 1 && req.invalid_range == 1, "zero suffix range bytes=-0 sets invalid_range");
 
     she_http_request_free(&req);
 }
@@ -168,6 +200,20 @@ static void test_security_engine(void) {
 
     SHE_TEST_ASSERT(she_security_validate_host(sec, "localhost:8899") == 1, "valid host accepted");
     SHE_TEST_ASSERT(she_security_validate_host(sec, "bad.host/evil") == 0, "malicious host with slash rejected");
+
+    /* Segment-accurate URI traversal validation */
+    SHE_TEST_ASSERT(she_security_validate_uri("/..foo") == 1, "valid filename /..foo allowed");
+    SHE_TEST_ASSERT(she_security_validate_uri("/../etc/passwd") == 0, "traversal /../etc/passwd blocked");
+
+    /* Standalone Transfer-Encoding smuggling rejection */
+    she_connection_t dummy_con;
+    memset(&dummy_con, 0, sizeof(dummy_con));
+    she_http_request_init(&dummy_con.request);
+    size_t hlen = 0;
+    const char *te_req = "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+    SHE_TEST_ASSERT(she_http_request_parse(&dummy_con.request, te_req, strlen(te_req), &hlen) == 1, "TE header parsed");
+    SHE_TEST_ASSERT(she_security_check_smuggling(&dummy_con) == -1, "standalone Transfer-Encoding rejected by smuggling check");
+    she_http_request_free(&dummy_con.request);
 
     she_security_free(sec);
 }

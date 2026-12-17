@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+c_server/she
+c_server/c_lighttpd
+c_server/build/
+*.o
+*.d

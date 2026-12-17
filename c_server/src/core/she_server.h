@@ -25,8 +25,8 @@ typedef struct {
     /* Basic Auth settings */
     int auth_enabled;
     char auth_path[128];     /* e.g. "/secure/" or "/admin/" */
-    char auth_user[64];     /* default: "admin" */
-    char auth_pass[64];     /* default: "she_secret123" */
+    char auth_user[64];     /* Configured via she.conf or SHE_AUTH_USER env */
+    char auth_pass[64];     /* Configured via she.conf or SHE_AUTH_PASS env */
     
     /* Vhost settings */
     int vhost_enabled;

@@ -36,6 +36,7 @@ int she_buffer_append_string_len(she_buffer_t *b, const char *s, size_t len);
 int she_buffer_append_char(she_buffer_t *b, char c);
 int she_buffer_append_int(she_buffer_t *b, long long val);
 int she_buffer_append_printf(she_buffer_t *b, const char *fmt, ...);
+int she_buffer_consume(she_buffer_t *b, size_t n);
 
 /* Inspection helpers */
 int she_buffer_is_empty(const she_buffer_t *b);

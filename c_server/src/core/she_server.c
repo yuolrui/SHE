@@ -446,7 +446,13 @@ static void she_server_check_timeouts(she_server_t *srv) {
     time_t now = time(NULL);
     for (int i = 0; i < srv->max_con_fds; i++) {
         she_connection_t *con = srv->fd_to_con[i];
-        if (con && (now - con->state_timestamp) > srv->config.keepalive_timeout_sec) {
+        if (!con) continue;
+        if ((now - con->state_timestamp) > srv->config.keepalive_timeout_sec) {
+            she_server_close_connection(srv, con);
+        } else if (con->state == SHE_CON_STATE_READ &&
+                   !she_buffer_is_empty(con->read_buf) &&
+                   (now - con->request_start_time) > 10) {
+            /* Slowloris mitigation: enforce strict max header read window */
             she_server_close_connection(srv, con);
         }
     }

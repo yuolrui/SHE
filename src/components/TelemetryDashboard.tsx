@@ -15,6 +15,7 @@ import {
   Layers,
   Sparkles,
 } from 'lucide-react';
+import { openStudioAuthModal, studioFetch } from '../lib/studioAuth';
 
 interface MetricsSnapshot {
   scrapes_total: number;
@@ -1580,12 +1581,13 @@ function formatDuration(sec: number): string {
   return `${s}s`;
 }
 
-async function queryCEngine<T>(reqPath: string): Promise<{ data: T | null; latencyMs: number }> {
-  const res = await fetch('/api/c-server/request', {
+async function queryCEngine<T>(reqPath: string): Promise<{ data: T | null; latencyMs: number; unauthorized?: boolean }> {
+  const res = await studioFetch('/api/c-server/request', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ method: 'GET', path: reqPath, headers: {} }),
   });
+  if (res.status === 401) return { data: null, latencyMs: 0, unauthorized: true };
   if (!res.ok) return { data: null, latencyMs: 0 };
   const payload = await res.json();
   if (!payload || typeof payload.body !== 'string') return { data: null, latencyMs: 0 };
@@ -1787,6 +1789,10 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<SyntheticDiffSnapshot>('/synthetic-diff-status?json=1'),
       ]);
 
+      if (mRes.unauthorized) {
+        setActionBanner('Studio control plane is locked. Click Unlock Studio in the header to view live engine telemetry.');
+        return;
+      }
       if (mRes.data) {
         setMetrics(mRes.data);
         const ts = new Date().toTimeString().slice(0, 8);
@@ -1908,10 +1914,14 @@ export const TelemetryDashboard: React.FC = () => {
     setIsActionRunning(true);
     setActionBanner(null);
     try {
-      const { data } = await queryCEngine<{ status: string; config_reloads_total: number; active_connections_preserved: number }>('/self-heal/reload');
-      if (data) {
+      const res = await queryCEngine<{ status: string; config_reloads_total: number; active_connections_preserved: number }>('/self-heal/reload');
+      if (res.unauthorized) {
+        openStudioAuthModal('Unlock the Studio control plane to execute engine actions.');
+        return;
+      }
+      if (res.data) {
         setActionBanner(
-          `Zero-Downtime Hot Reload complete (${data.status}) · Reload #${data.config_reloads_total} · Preserved ${data.active_connections_preserved} active connections`
+          `Zero-Downtime Hot Reload complete (${res.data.status}) · Reload #${res.data.config_reloads_total} · Preserved ${res.data.active_connections_preserved} active connections`
         );
       }
       await fetchAllTelemetry();

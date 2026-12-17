@@ -10,6 +10,7 @@ typedef struct she_server she_server_t;
 typedef struct she_connection she_connection_t;
 
 #define SHE_RATE_LIMIT_BUCKET_SIZE 256
+#define SHE_RATE_LIMIT_MAX_ENTRIES 4096
 #define SHE_MAX_SECURITY_HEADERS   8
 
 typedef struct she_rate_entry {
@@ -35,6 +36,7 @@ typedef struct she_security_config {
 typedef struct she_security {
     she_security_config_t config;
     she_rate_entry_t *rate_buckets[SHE_RATE_LIMIT_BUCKET_SIZE];
+    size_t total_rate_entries;
     uint64_t total_rate_blocks;
     uint64_t total_host_rejections;
     uint64_t total_traversal_blocks;

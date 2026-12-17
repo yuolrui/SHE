@@ -1,6 +1,7 @@
 #include "modules/mod_auth.h"
 #include "core/she_server.h"
 #include "core/she_connection.h"
+#include <openssl/crypto.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,9 +26,9 @@ static int base64_decode(const char *src, size_t src_len, char *dst, size_t dst_
         if (isspace(c)) continue;
         if (c == '=') break;
         int val = dtable[c];
-        if (val & 0x80) continue;
+        if (val & 0x80) return -1;
         
-        buf = (buf << 6) | val;
+        buf = (buf << 6) | (unsigned int)val;
         bits += 6;
         if (bits >= 8) {
             bits -= 8;
@@ -37,6 +38,58 @@ static int base64_decode(const char *src, size_t src_len, char *dst, size_t dst_
     }
     dst[di] = '\0';
     return (int)di;
+}
+
+static int path_matches_prefix(const char *path, const char *prefix) {
+    if (!path || !prefix || !*prefix) return 0;
+    char norm_prefix[256];
+    strncpy(norm_prefix, prefix, sizeof(norm_prefix) - 1);
+    norm_prefix[sizeof(norm_prefix) - 1] = '\0';
+    size_t plen = strlen(norm_prefix);
+    while (plen > 1 && norm_prefix[plen - 1] == '/') {
+        norm_prefix[--plen] = '\0';
+    }
+    return (strcmp(path, norm_prefix) == 0 ||
+            (strncmp(path, norm_prefix, plen) == 0 && (path[plen] == '/' || path[plen] == '\0')));
+}
+
+static int vhost_docroot_is_protected(const char *docroot, const char *configured_prefix) {
+    if (!docroot || !*docroot) return 0;
+    /* Match trailing directory segment against protected zones such as /secure or /admin */
+    const char *slash = strrchr(docroot, '/');
+    const char *tail = slash ? slash : docroot;
+    if (path_matches_prefix(tail, "/secure") || path_matches_prefix(tail, "/admin")) {
+        return 1;
+    }
+    if (configured_prefix && *configured_prefix && path_matches_prefix(tail, configured_prefix)) {
+        return 1;
+    }
+    return 0;
+}
+
+static int is_mutating_admin_endpoint(const char *uri) {
+    if (!uri) return 0;
+    static const char *const protected_ops[] = {
+        "/self-heal/reload",
+        "/raft/propose",
+        "/pqc/encapsulate",
+        "/ebpf/blacklist",
+        "/uring/submit",
+        "/xds/canary",
+        "/xds/sync",
+        "/acme/renew",
+        "/proxy-pool/acquire",
+        "/proxy-pool/release",
+        "/sandbox/audit",
+        "/qkd/consume-key",
+        NULL
+    };
+    for (int i = 0; protected_ops[i] != NULL; i++) {
+        if (strcmp(uri, protected_ops[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void send_401_unauthorized(she_server_t *srv, she_connection_t *con) {
@@ -91,29 +144,40 @@ static she_handler_t mod_auth_subrequest_start(she_server_t *srv, she_connection
     const char *uri = she_buffer_cstr(con->request.uri_path);
     if (!uri) return SHE_HANDLER_GO_ON;
     
-    /* Protected paths: check srv->config.auth_path or default to /secure or /admin */
     int is_protected = 0;
-    if (srv->config.auth_enabled && srv->config.auth_path[0] != '\0') {
-        char prefix[128];
-        strncpy(prefix, srv->config.auth_path, sizeof(prefix) - 1);
-        prefix[sizeof(prefix) - 1] = '\0';
-        size_t plen = strlen(prefix);
-        while (plen > 1 && prefix[plen - 1] == '/') {
-            prefix[--plen] = '\0';
-        }
-        if (strcmp(uri, prefix) == 0 || 
-            (strncmp(uri, prefix, plen) == 0 && (uri[plen] == '/' || uri[plen] == '\0'))) {
+    const char *conf_path = (srv->config.auth_enabled && srv->config.auth_path[0] != '\0')
+                            ? srv->config.auth_path : NULL;
+
+    /* 1. URI prefix protection */
+    if ((conf_path && path_matches_prefix(uri, conf_path)) ||
+        path_matches_prefix(uri, "/secure") ||
+        path_matches_prefix(uri, "/admin")) {
+        is_protected = 1;
+    }
+
+    /* 2. Effective virtual host docroot protection (prevents Host: secure.local bypass) */
+    if (!is_protected && !she_buffer_is_empty(con->request.vhost_docroot)) {
+        const char *vhost_root = she_buffer_cstr(con->request.vhost_docroot);
+        if (vhost_docroot_is_protected(vhost_root, conf_path)) {
             is_protected = 1;
         }
-    } else {
-        if (strcmp(uri, "/secure") == 0 || strncmp(uri, "/secure/", 8) == 0 ||
-            strcmp(uri, "/admin") == 0 || strncmp(uri, "/admin/", 7) == 0) {
-            is_protected = 1;
-        }
+    }
+
+    /* 3. State-changing control/module endpoints always require auth */
+    if (!is_protected && is_mutating_admin_endpoint(uri)) {
+        is_protected = 1;
     }
     
     if (!is_protected) {
         return SHE_HANDLER_GO_ON;
+    }
+
+    /* Fail closed when credentials are not configured */
+    const char *user = srv->config.auth_user;
+    const char *pass = srv->config.auth_pass;
+    if (!user || !*user || !pass || !*pass) {
+        send_401_unauthorized(srv, con);
+        return SHE_HANDLER_FINISHED;
     }
     
     /* Check Authorization header */
@@ -130,19 +194,27 @@ static she_handler_t mod_auth_subrequest_start(she_server_t *srv, she_connection
     const char *b64 = auth_hdr + 6;
     while (*b64 == ' ') b64++;
     
-    char creds[128];
-    if (base64_decode(b64, strlen(b64), creds, sizeof(creds)) <= 0) {
+    char creds[160];
+    int creds_len = base64_decode(b64, strlen(b64), creds, sizeof(creds));
+    if (creds_len <= 0) {
         send_401_unauthorized(srv, con);
         return SHE_HANDLER_FINISHED;
     }
     
-    char expected[128];
-    const char *user = srv->config.auth_user[0] ? srv->config.auth_user : "admin";
-    const char *pass = srv->config.auth_pass[0] ? srv->config.auth_pass : "she_secret123";
-    snprintf(expected, sizeof(expected), "%s:%s", user, pass);
+    char expected[160];
+    int expected_len = snprintf(expected, sizeof(expected), "%s:%s", user, pass);
+    if (expected_len <= 0 || (size_t)expected_len >= sizeof(expected)) {
+        OPENSSL_cleanse(creds, sizeof(creds));
+        send_401_unauthorized(srv, con);
+        return SHE_HANDLER_FINISHED;
+    }
     
-    /* Also allow demo account demo:she_demo */
-    if (strcmp(creds, expected) != 0 && strcmp(creds, "demo:she_demo") != 0) {
+    int auth_ok = ((size_t)creds_len == (size_t)expected_len &&
+                   CRYPTO_memcmp(creds, expected, (size_t)expected_len) == 0);
+    OPENSSL_cleanse(creds, sizeof(creds));
+    OPENSSL_cleanse(expected, sizeof(expected));
+
+    if (!auth_ok) {
         send_401_unauthorized(srv, con);
         return SHE_HANDLER_FINISHED;
     }
@@ -156,7 +228,7 @@ she_plugin_t *mod_auth_plugin_init(void) {
     memset(&p, 0, sizeof(p));
     p.version = 1;
     p.name = "mod_auth";
-    p.description = "SHE HTTP Basic Authentication subsystem (RFC 7617) for secure directories";
+    p.description = "SHE HTTP Basic Authentication subsystem (RFC 7617) for protected directories & admin actions";
     p.handle_subrequest_start = mod_auth_subrequest_start;
     return &p;
 }

@@ -67,11 +67,15 @@ int she_config_load_file(she_server_config_t *cfg, const char *filepath) {
         } else if (strcmp(key, "auth.enable") == 0) {
             cfg->auth_enabled = atoi(val);
         } else if (strcmp(key, "auth.path") == 0) {
-            strncpy(cfg->auth_path, val, sizeof(cfg->auth_path) - 1);
+            snprintf(cfg->auth_path, sizeof(cfg->auth_path), "%s", val);
         } else if (strcmp(key, "auth.user") == 0) {
-            strncpy(cfg->auth_user, val, sizeof(cfg->auth_user) - 1);
+            if (val[0] != '\0') {
+                snprintf(cfg->auth_user, sizeof(cfg->auth_user), "%s", val);
+            }
         } else if (strcmp(key, "auth.password") == 0) {
-            strncpy(cfg->auth_pass, val, sizeof(cfg->auth_pass) - 1);
+            if (val[0] != '\0') {
+                snprintf(cfg->auth_pass, sizeof(cfg->auth_pass), "%s", val);
+            }
         } else if (strcmp(key, "vhost.enable") == 0) {
             cfg->vhost_enabled = atoi(val);
         } else if (strcmp(key, "vhost.map") == 0) {

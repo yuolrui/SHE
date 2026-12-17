@@ -2,14 +2,15 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
-import { spawn, exec, ChildProcess } from 'child_process';
+import crypto from 'crypto';
+import { spawn, execFile, ChildProcess } from 'child_process';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const C_SERVER_PORT = 8899;
@@ -17,6 +18,122 @@ const C_SERVER_DIR = path.resolve(__dirname, 'c_server');
 const SHE_BIN = path.resolve(C_SERVER_DIR, 'she');
 const LEGACY_BIN = path.resolve(C_SERVER_DIR, 'c_lighttpd');
 const C_SERVER_WWW = path.resolve(C_SERVER_DIR, 'www');
+
+// ----------------- Studio Control-Plane Auth -----------------
+
+const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const ENV_ADMIN_PASSCODE = process.env.STUDIO_ADMIN_PASSCODE?.trim() || '';
+
+interface StoredPasscodeHash {
+  salt: string;
+  hash: string;
+}
+
+let runtimePasscodeHash: StoredPasscodeHash | null = ENV_ADMIN_PASSCODE
+  ? hashPasscode(ENV_ADMIN_PASSCODE)
+  : null;
+
+function hashPasscode(passcode: string): StoredPasscodeHash {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(passcode, salt, 32).toString('hex');
+  return { salt, hash };
+}
+
+function verifyPasscode(passcode: string, stored: StoredPasscodeHash): boolean {
+  const derived = crypto.scryptSync(passcode, stored.salt, 32);
+  const expected = Buffer.from(stored.hash, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function issueSessionToken(): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      iat: Date.now(),
+      exp: Date.now() + 24 * 60 * 60 * 1000,
+      jti: crypto.randomBytes(12).toString('hex'),
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(authHeader: string | undefined): boolean {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
+  const token = authHeader.slice(7).trim();
+  const dot = token.indexOf('.');
+  if (dot <= 0) return false;
+  const payload = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  if (!payload || !sig) return false;
+
+  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest();
+  let providedSig: Buffer;
+  try {
+    providedSig = Buffer.from(sig, 'base64url');
+  } catch {
+    return false;
+  }
+  if (providedSig.length !== expectedSig.length || !crypto.timingSafeEqual(providedSig, expectedSig)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8'));
+    return typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function requireStudioAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (!runtimePasscodeHash) {
+    return res.status(401).json({
+      error: 'Studio admin passcode is not configured yet. Complete one-time setup first.',
+      configured: false,
+    });
+  }
+  if (!verifySessionToken(req.headers.authorization)) {
+    return res.status(401).json({
+      error: 'Studio authentication required',
+      configured: true,
+    });
+  }
+  next();
+}
+
+app.get('/api/studio-auth/status', (req, res) => {
+  res.json({
+    configured: Boolean(runtimePasscodeHash),
+    authenticated: Boolean(runtimePasscodeHash && verifySessionToken(req.headers.authorization)),
+    envConfigured: Boolean(ENV_ADMIN_PASSCODE),
+  });
+});
+
+app.post('/api/studio-auth/setup', (req, res) => {
+  if (runtimePasscodeHash) {
+    return res.status(409).json({ error: 'Studio passcode is already configured' });
+  }
+  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+  if (passcode.length < 6 || passcode.length > 128) {
+    return res.status(400).json({ error: 'Passcode must be between 6 and 128 characters' });
+  }
+  runtimePasscodeHash = hashPasscode(passcode);
+  appendLog('Configured Studio control-plane passcode');
+  res.json({ token: issueSessionToken(), configured: true, authenticated: true });
+});
+
+app.post('/api/studio-auth/login', (req, res) => {
+  if (!runtimePasscodeHash) {
+    return res.status(400).json({ error: 'Studio passcode has not been initialized yet' });
+  }
+  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+  if (!passcode || !verifyPasscode(passcode, runtimePasscodeHash)) {
+    return res.status(401).json({ error: 'Invalid Studio passcode' });
+  }
+  res.json({ token: issueSessionToken(), configured: true, authenticated: true });
+});
+
+// ----------------- C Engine Process Management -----------------
 
 function getCServerBin(): string {
   if (fs.existsSync(SHE_BIN)) return SHE_BIN;
@@ -38,17 +155,15 @@ function appendLog(line: string) {
 
 function ensureCompiled(): Promise<{ success: boolean; output: string }> {
   return new Promise((resolve) => {
-    exec('which gcc || (apt-get update && apt-get install -y gcc make)', () => {
-      exec('make -C ' + C_SERVER_DIR, (err, stdout, stderr) => {
-        const output = (stdout || '') + '\n' + (stderr || '');
-        const bin = getCServerBin();
-        if (fs.existsSync(bin)) {
-          try {
-            fs.chmodSync(bin, 0o755);
-          } catch (e) {}
-        }
-        resolve({ success: !err && fs.existsSync(bin), output });
-      });
+    execFile('make', ['-C', C_SERVER_DIR, '-j4'], { maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const output = (stdout || '') + '\n' + (stderr || '');
+      const bin = getCServerBin();
+      if (fs.existsSync(bin)) {
+        try {
+          fs.chmodSync(bin, 0o755);
+        } catch (e) {}
+      }
+      resolve({ success: !err && fs.existsSync(bin), output });
     });
   });
 }
@@ -173,7 +288,7 @@ app.get('/api/c-server/status', (_req, res) => {
   });
 });
 
-app.post('/api/c-server/start', async (_req, res) => {
+app.post('/api/c-server/start', requireStudioAuth, async (_req, res) => {
   const success = await startCServerProcess();
   res.json({
     success,
@@ -182,45 +297,57 @@ app.post('/api/c-server/start', async (_req, res) => {
   });
 });
 
-app.post('/api/c-server/stop', async (_req, res) => {
+app.post('/api/c-server/stop', requireStudioAuth, async (_req, res) => {
   await stopCServerProcess();
   res.json({ success: true, isRunning: false });
 });
 
-app.post('/api/c-server/compile', (_req, res) => {
+app.post('/api/c-server/compile', requireStudioAuth, (_req, res) => {
   const startTime = Date.now();
-  appendLog('Executing: make -C c_server clean && make -C c_server');
+  appendLog('Executing: make -C c_server clean && make -C c_server -j4');
 
-  exec('make -C ' + C_SERVER_DIR + ' clean && make -C ' + C_SERVER_DIR, (err, stdout, stderr) => {
-    const elapsed = Date.now() - startTime;
-    const output = (stdout || '') + '\n' + (stderr || '');
-    const bin = getCServerBin();
-    const success = !err && fs.existsSync(bin);
-
-    if (success && fs.existsSync(bin)) {
-      try {
-        fs.chmodSync(bin, 0o755);
-      } catch (e) {}
+  execFile('make', ['-C', C_SERVER_DIR, 'clean'], { maxBuffer: 2 * 1024 * 1024 }, (cleanErr, cleanOut, cleanErrOut) => {
+    if (cleanErr) {
+      return res.json({
+        success: false,
+        output: (cleanOut || '') + '\n' + (cleanErrOut || ''),
+        elapsed: Date.now() - startTime,
+        binarySize: 0,
+        exitCode: (cleanErr as any).code || 1,
+      });
     }
 
-    appendLog(`Compile ${success ? 'SUCCEEDED' : 'FAILED'} in ${elapsed}ms`);
+    execFile('make', ['-C', C_SERVER_DIR, '-j4'], { maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const elapsed = Date.now() - startTime;
+      const output = (stdout || '') + '\n' + (stderr || '');
+      const bin = getCServerBin();
+      const success = !err && fs.existsSync(bin);
 
-    let binarySize = 0;
-    if (fs.existsSync(bin)) {
-      binarySize = fs.statSync(bin).size;
-    }
+      if (success && fs.existsSync(bin)) {
+        try {
+          fs.chmodSync(bin, 0o755);
+        } catch (e) {}
+      }
 
-    res.json({
-      success,
-      output,
-      elapsed,
-      binarySize,
-      exitCode: err ? (err as any).code || 1 : 0,
+      appendLog(`Compile ${success ? 'SUCCEEDED' : 'FAILED'} in ${elapsed}ms`);
+
+      let binarySize = 0;
+      if (fs.existsSync(bin)) {
+        binarySize = fs.statSync(bin).size;
+      }
+
+      res.json({
+        success,
+        output,
+        elapsed,
+        binarySize,
+        exitCode: err ? (err as any).code || 1 : 0,
+      });
     });
   });
 });
 
-app.post('/api/c-server/request', async (req, res) => {
+app.post('/api/c-server/request', requireStudioAuth, async (req, res) => {
   const { method = 'GET', path: reqPath = '/', headers = {}, body = '' } = req.body;
 
   // Auto-start if stopped
@@ -280,7 +407,7 @@ app.post('/api/c-server/request', async (req, res) => {
   clientReq.end();
 });
 
-app.post('/api/c-server/benchmark', async (req, res) => {
+app.post('/api/c-server/benchmark', requireStudioAuth, async (req, res) => {
   const totalRequests = Math.min(Math.max(parseInt(req.body.requests || '100', 10), 10), 1000);
   const concurrency = Math.min(Math.max(parseInt(req.body.concurrency || '10', 10), 1), 50);
   const targetPath = req.body.path || '/index.html';
@@ -376,301 +503,75 @@ app.post('/api/c-server/benchmark', async (req, res) => {
   });
 });
 
-app.get('/api/c-server/files', (_req, res) => {
-  const fileEntries = [
-    { folder: 'core', relPath: 'src/core/she_server.h', name: 'she_server.h' },
-    { folder: 'core', relPath: 'src/core/she_server.c', name: 'she_server.c' },
-    { folder: 'core', relPath: 'src/core/she_connection.h', name: 'she_connection.h' },
-    { folder: 'core', relPath: 'src/core/she_connection.c', name: 'she_connection.c' },
-    { folder: 'core', relPath: 'src/core/she_chunkqueue.h', name: 'she_chunkqueue.h' },
-    { folder: 'core', relPath: 'src/core/she_chunkqueue.c', name: 'she_chunkqueue.c' },
-    { folder: 'core', relPath: 'src/core/she_buffer.h', name: 'she_buffer.h' },
-    { folder: 'core', relPath: 'src/core/she_buffer.c', name: 'she_buffer.c' },
-    { folder: 'core', relPath: 'src/core/she_config.h', name: 'she_config.h' },
-    { folder: 'core', relPath: 'src/core/she_config.c', name: 'she_config.c' },
-    { folder: 'security', relPath: 'src/security/she_security.h', name: 'she_security.h' },
-    { folder: 'security', relPath: 'src/security/she_security.c', name: 'she_security.c' },
-    { folder: 'event', relPath: 'src/event/she_fdevent.h', name: 'she_fdevent.h' },
-    { folder: 'event', relPath: 'src/event/she_fdevent.c', name: 'she_fdevent.c' },
-    { folder: 'net', relPath: 'src/net/she_net.h', name: 'she_net.h' },
-    { folder: 'net', relPath: 'src/net/she_net.c', name: 'she_net.c' },
-    { folder: 'http', relPath: 'src/http/she_http_parser.h', name: 'she_http_parser.h' },
-    { folder: 'http', relPath: 'src/http/she_http_parser.c', name: 'she_http_parser.c' },
-    { folder: 'http', relPath: 'src/http/she_mime.h', name: 'she_mime.h' },
-    { folder: 'http', relPath: 'src/http/she_mime.c', name: 'she_mime.c' },
-    { folder: 'modules', relPath: 'src/modules/she_plugin.h', name: 'she_plugin.h' },
-    { folder: 'modules', relPath: 'src/modules/she_plugin.c', name: 'she_plugin.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_auth.h', name: 'mod_auth.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_auth.c', name: 'mod_auth.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_vhost.h', name: 'mod_vhost.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_vhost.c', name: 'mod_vhost.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_fastcgi.h', name: 'mod_fastcgi.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_fastcgi.c', name: 'mod_fastcgi.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_status.h', name: 'mod_status.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_status.c', name: 'mod_status.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_indexfile.h', name: 'mod_indexfile.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_indexfile.c', name: 'mod_indexfile.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_dirlisting.h', name: 'mod_dirlisting.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_dirlisting.c', name: 'mod_dirlisting.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_accesslog.h', name: 'mod_accesslog.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_accesslog.c', name: 'mod_accesslog.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_deflate.h', name: 'mod_deflate.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_deflate.c', name: 'mod_deflate.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_rewrite.h', name: 'mod_rewrite.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_rewrite.c', name: 'mod_rewrite.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_proxy.h', name: 'mod_proxy.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_proxy.c', name: 'mod_proxy.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_websocket.h', name: 'mod_websocket.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_websocket.c', name: 'mod_websocket.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_ssl.h', name: 'mod_ssl.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_ssl.c', name: 'mod_ssl.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_http2.h', name: 'mod_http2.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_http2.c', name: 'mod_http2.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_wasm.h', name: 'mod_wasm.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_wasm.c', name: 'mod_wasm.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_ebpf.h', name: 'mod_ebpf.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_ebpf.c', name: 'mod_ebpf.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_acme.h', name: 'mod_acme.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_acme.c', name: 'mod_acme.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_quic.h', name: 'mod_quic.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_quic.c', name: 'mod_quic.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_wireguard.h', name: 'mod_wireguard.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_wireguard.c', name: 'mod_wireguard.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_grpc.h', name: 'mod_grpc.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_grpc.c', name: 'mod_grpc.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_ai_gateway.h', name: 'mod_ai_gateway.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_ai_gateway.c', name: 'mod_ai_gateway.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_raft.h', name: 'mod_raft.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_raft.c', name: 'mod_raft.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_otel.h', name: 'mod_otel.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_otel.c', name: 'mod_otel.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_dpdk.h', name: 'mod_dpdk.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_dpdk.c', name: 'mod_dpdk.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_tc_flower.h', name: 'mod_tc_flower.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_tc_flower.c', name: 'mod_tc_flower.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_hw_mesh.h', name: 'mod_hw_mesh.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_hw_mesh.c', name: 'mod_hw_mesh.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_pqc.h', name: 'mod_pqc.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_pqc.c', name: 'mod_pqc.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_http4.h', name: 'mod_http4.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_http4.c', name: 'mod_http4.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_terabit_fabric.h', name: 'mod_terabit_fabric.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_terabit_fabric.c', name: 'mod_terabit_fabric.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_qkd.h', name: 'mod_qkd.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_qkd.c', name: 'mod_qkd.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_nanocore.h', name: 'mod_nanocore.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_nanocore.c', name: 'mod_nanocore.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_neural_routing.h', name: 'mod_neural_routing.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_neural_routing.c', name: 'mod_neural_routing.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_waveguide.h', name: 'mod_waveguide.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_waveguide.c', name: 'mod_waveguide.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_dtn_bundle.h', name: 'mod_dtn_bundle.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_dtn_bundle.c', name: 'mod_dtn_bundle.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_planetary_grid.h', name: 'mod_planetary_grid.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_planetary_grid.c', name: 'mod_planetary_grid.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_self_heal.h', name: 'mod_self_heal.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_self_heal.c', name: 'mod_self_heal.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_sandbox.h', name: 'mod_sandbox.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_sandbox.c', name: 'mod_sandbox.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_metrics.h', name: 'mod_metrics.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_metrics.c', name: 'mod_metrics.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_proxy_pool.h', name: 'mod_proxy_pool.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_proxy_pool.c', name: 'mod_proxy_pool.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_mtls.h', name: 'mod_mtls.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_mtls.c', name: 'mod_mtls.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_cloud_mesh.h', name: 'mod_cloud_mesh.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_cloud_mesh.c', name: 'mod_cloud_mesh.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_io_uring.h', name: 'mod_io_uring.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_io_uring.c', name: 'mod_io_uring.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_xds.h', name: 'mod_xds.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_xds.c', name: 'mod_xds.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_profiler.h', name: 'mod_profiler.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_profiler.c', name: 'mod_profiler.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_dpu_offload.h', name: 'mod_dpu_offload.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_dpu_offload.c', name: 'mod_dpu_offload.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_zk_attest.h', name: 'mod_zk_attest.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_zk_attest.c', name: 'mod_zk_attest.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_rdma.h', name: 'mod_rdma.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_rdma.c', name: 'mod_rdma.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_cpo.h', name: 'mod_cpo.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_cpo.c', name: 'mod_cpo.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_bbrv3.h', name: 'mod_bbrv3.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_bbrv3.c', name: 'mod_bbrv3.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_formal_fsm.h', name: 'mod_formal_fsm.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_formal_fsm.c', name: 'mod_formal_fsm.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_afxdp.h', name: 'mod_afxdp.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_afxdp.c', name: 'mod_afxdp.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_federation.h', name: 'mod_federation.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_federation.c', name: 'mod_federation.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_replay.h', name: 'mod_replay.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_replay.c', name: 'mod_replay.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_enclave.h', name: 'mod_enclave.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_enclave.c', name: 'mod_enclave.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_neuro_edge.h', name: 'mod_neuro_edge.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_neuro_edge.c', name: 'mod_neuro_edge.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_keyvault.h', name: 'mod_keyvault.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_keyvault.c', name: 'mod_keyvault.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_gpu_tee.h', name: 'mod_gpu_tee.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_gpu_tee.c', name: 'mod_gpu_tee.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_mldsa_mesh.h', name: 'mod_mldsa_mesh.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_mldsa_mesh.c', name: 'mod_mldsa_mesh.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_rdma_snap.h', name: 'mod_rdma_snap.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_rdma_snap.c', name: 'mod_rdma_snap.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_cxl_fabric.h', name: 'mod_cxl_fabric.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_cxl_fabric.c', name: 'mod_cxl_fabric.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_orbital_mesh.h', name: 'mod_orbital_mesh.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_orbital_mesh.c', name: 'mod_orbital_mesh.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_mpc_telemetry.h', name: 'mod_mpc_telemetry.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_mpc_telemetry.c', name: 'mod_mpc_telemetry.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_cxl_rdma.h', name: 'mod_cxl_rdma.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_cxl_rdma.c', name: 'mod_cxl_rdma.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_orbital_qkd.h', name: 'mod_orbital_qkd.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_orbital_qkd.c', name: 'mod_orbital_qkd.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_policy_synth.h', name: 'mod_policy_synth.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_policy_synth.c', name: 'mod_policy_synth.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_photonic_allreduce.h', name: 'mod_photonic_allreduce.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_photonic_allreduce.c', name: 'mod_photonic_allreduce.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_tee_ledger.h', name: 'mod_tee_ledger.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_tee_ledger.c', name: 'mod_tee_ledger.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_chaos_governor.h', name: 'mod_chaos_governor.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_chaos_governor.c', name: 'mod_chaos_governor.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_photonic_hv.h', name: 'mod_photonic_hv.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_photonic_hv.c', name: 'mod_photonic_hv.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_threshold_bft.h', name: 'mod_threshold_bft.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_threshold_bft.c', name: 'mod_threshold_bft.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_carbon_sla.h', name: 'mod_carbon_sla.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_carbon_sla.c', name: 'mod_carbon_sla.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_zk_optical.h', name: 'mod_zk_optical.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_zk_optical.c', name: 'mod_zk_optical.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_sovereign_migrate.h', name: 'mod_sovereign_migrate.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_sovereign_migrate.c', name: 'mod_sovereign_migrate.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_thermal_guard.h', name: 'mod_thermal_guard.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_thermal_guard.c', name: 'mod_thermal_guard.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_qrepeater.h', name: 'mod_qrepeater.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_qrepeater.c', name: 'mod_qrepeater.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_photonic_sched.h', name: 'mod_photonic_sched.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_photonic_sched.c', name: 'mod_photonic_sched.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_verifiable_ai.h', name: 'mod_verifiable_ai.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_verifiable_ai.c', name: 'mod_verifiable_ai.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_orbital_cluster.h', name: 'mod_orbital_cluster.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_orbital_cluster.c', name: 'mod_orbital_cluster.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_microcode_evolve.h', name: 'mod_microcode_evolve.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_microcode_evolve.c', name: 'mod_microcode_evolve.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_bio_quorum.h', name: 'mod_bio_quorum.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_bio_quorum.c', name: 'mod_bio_quorum.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_agi_fabric.h', name: 'mod_agi_fabric.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_agi_fabric.c', name: 'mod_agi_fabric.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_silicon_heal.h', name: 'mod_silicon_heal.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_silicon_heal.c', name: 'mod_silicon_heal.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_zk_invariance.h', name: 'mod_zk_invariance.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_zk_invariance.c', name: 'mod_zk_invariance.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_cryo_switch.h', name: 'mod_cryo_switch.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_cryo_switch.c', name: 'mod_cryo_switch.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_lagrange_relay.h', name: 'mod_lagrange_relay.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_lagrange_relay.c', name: 'mod_lagrange_relay.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_cheri_mte.h', name: 'mod_cheri_mte.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_cheri_mte.c', name: 'mod_cheri_mte.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_swarm_beam.h', name: 'mod_swarm_beam.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_swarm_beam.c', name: 'mod_swarm_beam.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_neutrino_ledger.h', name: 'mod_neutrino_ledger.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_neutrino_ledger.c', name: 'mod_neutrino_ledger.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_rtl_equiv.h', name: 'mod_rtl_equiv.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_rtl_equiv.c', name: 'mod_rtl_equiv.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_oort_lens.h', name: 'mod_oort_lens.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_oort_lens.c', name: 'mod_oort_lens.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_adiabatic_gate.h', name: 'mod_adiabatic_gate.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_adiabatic_gate.c', name: 'mod_adiabatic_gate.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_micro_hv_synth.h', name: 'mod_micro_hv_synth.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_micro_hv_synth.c', name: 'mod_micro_hv_synth.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_pulsar_clock.h', name: 'mod_pulsar_clock.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_pulsar_clock.c', name: 'mod_pulsar_clock.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_vacuum_tdm.h', name: 'mod_vacuum_tdm.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_vacuum_tdm.c', name: 'mod_vacuum_tdm.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_causal_cone.h', name: 'mod_causal_cone.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_causal_cone.c', name: 'mod_causal_cone.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_anyon_braid.h', name: 'mod_anyon_braid.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_anyon_braid.c', name: 'mod_anyon_braid.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_holographic_mirror.h', name: 'mod_holographic_mirror.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_holographic_mirror.c', name: 'mod_holographic_mirror.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_lean_prover.h', name: 'mod_lean_prover.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_lean_prover.c', name: 'mod_lean_prover.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_floquet_qec.h', name: 'mod_floquet_qec.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_floquet_qec.c', name: 'mod_floquet_qec.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_kramers_shaper.h', name: 'mod_kramers_shaper.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_kramers_shaper.c', name: 'mod_kramers_shaper.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_hott_kernel.h', name: 'mod_hott_kernel.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_hott_kernel.c', name: 'mod_hott_kernel.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_yang_mills.h', name: 'mod_yang_mills.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_yang_mills.c', name: 'mod_yang_mills.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_casimir_switch.h', name: 'mod_casimir_switch.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_casimir_switch.c', name: 'mod_casimir_switch.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_topos_ledger.h', name: 'mod_topos_ledger.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_topos_ledger.c', name: 'mod_topos_ledger.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_string_net.h', name: 'mod_string_net.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_string_net.c', name: 'mod_string_net.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_bekenstein_buf.h', name: 'mod_bekenstein_buf.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_bekenstein_buf.c', name: 'mod_bekenstein_buf.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_omega_prover.h', name: 'mod_omega_prover.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_omega_prover.c', name: 'mod_omega_prover.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_mera_router.h', name: 'mod_mera_router.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_mera_router.c', name: 'mod_mera_router.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_schwinger_amp.h', name: 'mod_schwinger_amp.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_schwinger_amp.c', name: 'mod_schwinger_amp.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_martinlof_kernel.h', name: 'mod_martinlof_kernel.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_martinlof_kernel.c', name: 'mod_martinlof_kernel.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_tqft_cobordism.h', name: 'mod_tqft_cobordism.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_tqft_cobordism.c', name: 'mod_tqft_cobordism.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_symplectic_noether.h', name: 'mod_symplectic_noether.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_symplectic_noether.c', name: 'mod_symplectic_noether.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_cubical_modal.h', name: 'mod_cubical_modal.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_cubical_modal.c', name: 'mod_cubical_modal.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_segal_space.h', name: 'mod_segal_space.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_segal_space.c', name: 'mod_segal_space.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_landauer_buf.h', name: 'mod_landauer_buf.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_landauer_buf.c', name: 'mod_landauer_buf.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_bisim_guard.h', name: 'mod_bisim_guard.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_bisim_guard.c', name: 'mod_bisim_guard.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_operad_router.h', name: 'mod_operad_router.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_operad_router.c', name: 'mod_operad_router.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_hawking_page.h', name: 'mod_hawking_page.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_hawking_page.c', name: 'mod_hawking_page.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_directed_univ.h', name: 'mod_directed_univ.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_directed_univ.c', name: 'mod_directed_univ.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_derived_stack.h', name: 'mod_derived_stack.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_derived_stack.c', name: 'mod_derived_stack.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_keldysh_buf.h', name: 'mod_keldysh_buf.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_keldysh_buf.c', name: 'mod_keldysh_buf.c' },
-    { folder: 'modules', relPath: 'src/modules/mod_synthetic_diff.h', name: 'mod_synthetic_diff.h' },
-    { folder: 'modules', relPath: 'src/modules/mod_synthetic_diff.c', name: 'mod_synthetic_diff.c' },
-    { folder: 'main', relPath: 'src/main.c', name: 'main.c' },
+function readSafeCServerFile(relPath: string): { content: string; lines: number; size: number } | null {
+  const resolved = path.resolve(C_SERVER_DIR, relPath);
+  if (!resolved.startsWith(C_SERVER_DIR + path.sep) || !fs.existsSync(resolved)) {
+    return null;
+  }
+  const content = fs.readFileSync(resolved, 'utf-8');
+  return {
+    content,
+    lines: content.split('\n').length,
+    size: Buffer.byteLength(content, 'utf-8'),
+  };
+}
+
+function scanCSourceFiles(): Array<{ path: string; name: string; folder: string; content: string; lines: number; size: number }> {
+  const folderOrder = ['core', 'security', 'modules', 'event', 'net', 'http', 'main', 'tests', 'config', 'build', 'deploy'];
+  const entries: Array<{ folder: string; relPath: string; name: string }> = [];
+
+  const srcDir = path.resolve(C_SERVER_DIR, 'src');
+  if (fs.existsSync(srcDir)) {
+    const walk = (dir: string, folderKey: string) => {
+      const items = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const item of items) {
+        const full = path.resolve(dir, item.name);
+        if (!full.startsWith(srcDir + path.sep)) continue;
+        if (item.isDirectory()) {
+          walk(full, item.name);
+        } else if (item.name.endsWith('.c') || item.name.endsWith('.h')) {
+          const relPath = path.relative(C_SERVER_DIR, full).split(path.sep).join('/');
+          entries.push({ folder: folderKey, relPath, name: item.name });
+        }
+      }
+    };
+    walk(srcDir, 'main');
+  }
+
+  const staticMeta: Array<{ folder: string; relPath: string; name: string }> = [
     { folder: 'tests', relPath: 'tests/she_unit_tests.c', name: 'she_unit_tests.c' },
     { folder: 'config', relPath: 'she.conf', name: 'she.conf' },
     { folder: 'build', relPath: 'Makefile', name: 'Makefile' },
     { folder: 'deploy', relPath: 'Dockerfile', name: 'Dockerfile' },
     { folder: 'deploy', relPath: 'docker-compose.yml', name: 'docker-compose.yml' },
   ];
+  for (const m of staticMeta) {
+    entries.push(m);
+  }
 
-  const files = fileEntries.map(({ folder, relPath, name }) => {
-    const filePath = path.join(C_SERVER_DIR, relPath);
-    if (!fs.existsSync(filePath)) {
-      return { path: relPath, name, folder, content: '', lines: 0, size: 0 };
-    }
-    const content = fs.readFileSync(filePath, 'utf-8');
-    return {
-      path: relPath,
-      name,
-      folder,
-      content,
-      lines: content.split('\n').length,
-      size: Buffer.byteLength(content, 'utf-8'),
-    };
+  entries.sort((a, b) => {
+    const fa = folderOrder.indexOf(a.folder);
+    const fb = folderOrder.indexOf(b.folder);
+    if (fa !== fb) return (fa === -1 ? 99 : fa) - (fb === -1 ? 99 : fb);
+    return a.relPath.localeCompare(b.relPath);
   });
 
-  res.json({ files });
+  const results: Array<{ path: string; name: string; folder: string; content: string; lines: number; size: number }> = [];
+  for (const entry of entries) {
+    const data = readSafeCServerFile(entry.relPath);
+    if (data) {
+      results.push({ path: entry.relPath, name: entry.name, folder: entry.folder, ...data });
+    }
+  }
+  return results;
+}
+
+app.get('/api/c-server/files', (_req, res) => {
+  res.json({ files: scanCSourceFiles() });
 });
 
-app.get('/api/c-server/config', (_req, res) => {
-  const confPath = path.join(C_SERVER_DIR, 'she.conf');
+app.get('/api/c-server/config', requireStudioAuth, (_req, res) => {
+  const confPath = path.resolve(C_SERVER_DIR, 'she.conf');
   if (fs.existsSync(confPath)) {
     const content = fs.readFileSync(confPath, 'utf-8');
     res.json({ content, exists: true });
@@ -679,8 +580,8 @@ app.get('/api/c-server/config', (_req, res) => {
   }
 });
 
-app.post('/api/c-server/config', (req, res) => {
-  const confPath = path.join(C_SERVER_DIR, 'she.conf');
+app.post('/api/c-server/config', requireStudioAuth, (req, res) => {
+  const confPath = path.resolve(C_SERVER_DIR, 'she.conf');
   const { content } = req.body;
   if (typeof content === 'string') {
     fs.writeFileSync(confPath, content, 'utf-8');
@@ -691,7 +592,7 @@ app.post('/api/c-server/config', (req, res) => {
   }
 });
 
-app.get('/api/c-server/logs/access', (_req, res) => {
+app.get('/api/c-server/logs/access', requireStudioAuth, (_req, res) => {
   const logPaths = [
     path.join(C_SERVER_DIR, 'logs', 'access.log'),
     path.join(C_SERVER_DIR, 'access.log'),
@@ -714,9 +615,27 @@ app.get('/api/c-server/logs/access', (_req, res) => {
   res.json({ lines, count: lines.length });
 });
 
+const CORE_ENGINE_MODULES = new Set([
+  'she_security',
+  'mod_auth',
+  'mod_vhost',
+  'mod_fastcgi',
+  'mod_status',
+  'mod_indexfile',
+  'mod_dirlisting',
+  'mod_accesslog',
+  'mod_deflate',
+  'mod_rewrite',
+  'mod_proxy',
+  'mod_websocket',
+  'mod_ssl',
+  'mod_http2',
+  'mod_metrics',
+  'mod_self_heal',
+]);
+
 app.get('/api/c-server/plugins', (_req, res) => {
-  res.json({
-    plugins: [
+  const rawPlugins = [
       {
         name: 'she_security',
         version: '1.0',
@@ -1571,19 +1490,29 @@ app.get('/api/c-server/plugins', (_req, res) => {
         desc: 'Synthetic Differential Infinity-Sheaf Tangent-Bundle C11 Dataplane Verifier (/synthetic-diff-status, /synthetic-diff/prove)',
         active: true,
       },
-    ],
-  });
+  ];
+  const plugins = rawPlugins.map((p) => ({
+    ...p,
+    tier: CORE_ENGINE_MODULES.has(p.name) ? 'core' : 'simulated',
+    simulated: !CORE_ENGINE_MODULES.has(p.name),
+  }));
+  res.json({ plugins });
 });
 
-app.get('/api/c-server/download', (_req, res) => {
-  exec('tar -czf - -C ' + path.dirname(C_SERVER_DIR) + ' c_server', { encoding: 'buffer', maxBuffer: 10 * 1024 * 1024 }, (err, stdout) => {
-    if (err) {
-      return res.status(500).send('Error creating tarball');
+app.get('/api/c-server/download', requireStudioAuth, (_req, res) => {
+  execFile(
+    'tar',
+    ['-czf', '-', '--exclude=c_server/build', '--exclude=c_server/she', '--exclude=c_server/c_lighttpd', '-C', path.dirname(C_SERVER_DIR), 'c_server'],
+    { encoding: 'buffer', maxBuffer: 25 * 1024 * 1024 },
+    (err, stdout) => {
+      if (err) {
+        return res.status(500).send('Error creating tarball');
+      }
+      res.setHeader('Content-Type', 'application/gzip');
+      res.setHeader('Content-Disposition', 'attachment; filename="she-server.tar.gz"');
+      res.send(stdout);
     }
-    res.setHeader('Content-Type', 'application/gzip');
-    res.setHeader('Content-Disposition', 'attachment; filename="she-server.tar.gz"');
-    res.send(stdout);
-  });
+  );
 });
 
 // ----------------- Vite Integration -----------------

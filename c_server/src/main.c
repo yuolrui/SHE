@@ -58,8 +58,16 @@ int main(int argc, char *argv[]) {
     
     config.auth_enabled = 1;
     strcpy(config.auth_path, "/secure/");
-    strcpy(config.auth_user, "admin");
-    strcpy(config.auth_pass, "she_secret123");
+    config.auth_user[0] = '\0';
+    config.auth_pass[0] = '\0';
+    const char *env_user = getenv("SHE_AUTH_USER");
+    const char *env_pass = getenv("SHE_AUTH_PASS");
+    if (env_user && *env_user) {
+        snprintf(config.auth_user, sizeof(config.auth_user), "%s", env_user);
+    }
+    if (env_pass && *env_pass) {
+        snprintf(config.auth_pass, sizeof(config.auth_pass), "%s", env_pass);
+    }
     
     config.vhost_enabled = 1;
     strcpy(config.vhost_map, "docs.local:./www/docs,api.local:./www/api,secure.local:./www/secure");
@@ -123,7 +131,9 @@ int main(int argc, char *argv[]) {
     printf(" Security Engine: Active (Token-bucket Rate Limit: %.0f rps, Burst: %.0f)\n",
            config.security_cfg.rate_limit_rps, config.security_cfg.rate_limit_burst);
     printf(" Security Headers: nosniff, SAMEORIGIN, XSS-Protection, Referrer\n");
-    printf(" Basic Auth:      Active (%s, default admin:she_secret123)\n", config.auth_path);
+    printf(" Basic Auth:      Active (%s, %s)\n",
+           config.auth_path,
+           (config.auth_user[0] && config.auth_pass[0]) ? "credentials configured" : "fail-closed until configured");
     printf(" Virtual Hosts:   Active (docs.local, api.local, secure.local)\n");
     printf(" FastCGI Gateway: Active (/fastcgi, FastCGI 1.0 upstream client)\n");
     printf(" Gzip Deflate:    Active (RFC 1952 dynamic compression via zlib)\n");

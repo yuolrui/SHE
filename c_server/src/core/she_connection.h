@@ -55,6 +55,7 @@ typedef struct she_connection {
     
     she_con_state_t state;
     time_t state_timestamp;
+    time_t request_start_time;
     
     /* Request buffers */
     she_buffer_t *read_buf;

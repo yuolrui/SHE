@@ -49,6 +49,7 @@ typedef struct {
     
     /* Range header: Range: bytes=start-end */
     int has_range;
+    int invalid_range;
     off_t range_start;
     off_t range_end;
     

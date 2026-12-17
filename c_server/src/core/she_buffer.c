@@ -135,6 +135,20 @@ int she_buffer_append_printf(she_buffer_t *b, const char *fmt, ...) {
     return 0;
 }
 
+int she_buffer_consume(she_buffer_t *b, size_t n) {
+    if (!b || !b->ptr) return -1;
+    size_t len = she_buffer_len(b);
+    if (n == 0) return 0;
+    if (n >= len) {
+        she_buffer_reset(b);
+        return 0;
+    }
+    memmove(b->ptr, b->ptr + n, len - n);
+    b->used = (len - n) + 1;
+    b->ptr[b->used - 1] = '\0';
+    return 0;
+}
+
 int she_buffer_is_empty(const she_buffer_t *b) {
     return (!b || b->used <= 1);
 }

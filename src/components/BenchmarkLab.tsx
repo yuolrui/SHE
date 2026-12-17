@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { BarChart3, Zap, Activity, Clock, CheckCircle2, AlertCircle, RefreshCw } from 'lucide-react';
+import { openStudioAuthModal, studioFetch } from '../lib/studioAuth';
 
 interface BenchmarkResult {
   totalRequests: number;
@@ -29,7 +30,7 @@ export const BenchmarkLab: React.FC = () => {
   const runBenchmark = async () => {
     setIsRunning(true);
     try {
-      const res = await fetch('/api/c-server/benchmark', {
+      const res = await studioFetch('/api/c-server/benchmark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -38,6 +39,10 @@ export const BenchmarkLab: React.FC = () => {
           path: targetPath,
         }),
       });
+      if (res.status === 401) {
+        openStudioAuthModal('Unlock the Studio control plane to run load benchmarks.');
+        return;
+      }
       if (res.ok) {
         const contentType = res.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {

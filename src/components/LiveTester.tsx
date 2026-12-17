@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Play, Square, RotateCw, Send, Terminal, ShieldCheck, CheckCircle2, AlertTriangle, Clock, Zap, Lock, Globe } from 'lucide-react';
+import { openStudioAuthModal, studioFetch } from '../lib/studioAuth';
 
 interface ServerStatus {
   isRunning: boolean;
@@ -35,8 +36,8 @@ const PRESETS = [
     category: 'Security',
     method: 'GET',
     path: '/secure/',
-    headers: { Authorization: 'Basic YWRtaW46c2hlX3NlY3JldDEyMw==' },
-    desc: 'Passes valid credentials (admin:she_secret123) in Authorization header; returns 200 OK.',
+    headers: { Authorization: 'Basic <base64(SHE_AUTH_USER:SHE_AUTH_PASS)>' },
+    desc: 'Supply Base64-encoded SHE_AUTH_USER:SHE_AUTH_PASS credentials matching the runtime environment to access /secure/.',
   },
   {
     name: 'VHost: docs.local',
@@ -1969,14 +1970,16 @@ export const LiveTester: React.FC = () => {
 
   const handleStart = async () => {
     try {
-      await fetch('/api/c-server/start', { method: 'POST' });
+      const res = await studioFetch('/api/c-server/start', { method: 'POST' });
+      if (res.status === 401) openStudioAuthModal('Unlock the Studio control plane to start the SHE daemon.');
     } catch {}
     fetchStatus();
   };
 
   const handleStop = async () => {
     try {
-      await fetch('/api/c-server/stop', { method: 'POST' });
+      const res = await studioFetch('/api/c-server/stop', { method: 'POST' });
+      if (res.status === 401) openStudioAuthModal('Unlock the Studio control plane to stop the SHE daemon.');
     } catch {}
     fetchStatus();
   };
@@ -1985,7 +1988,12 @@ export const LiveTester: React.FC = () => {
     setIsCompiling(true);
     setCompilerOutput('Compiling SHE binary with gcc -Wall -Wextra -O2...');
     try {
-      const res = await fetch('/api/c-server/compile', { method: 'POST' });
+      const res = await studioFetch('/api/c-server/compile', { method: 'POST' });
+      if (res.status === 401) {
+        openStudioAuthModal('Unlock the Studio control plane to compile the SHE binary.');
+        setCompilerOutput(null);
+        return;
+      }
       if (res.ok) {
         const contentType = res.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {
@@ -2017,7 +2025,7 @@ export const LiveTester: React.FC = () => {
     }
 
     try {
-      const res = await fetch('/api/c-server/request', {
+      const res = await studioFetch('/api/c-server/request', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -2026,6 +2034,10 @@ export const LiveTester: React.FC = () => {
           headers: parsedHeaders,
         }),
       });
+      if (res.status === 401) {
+        openStudioAuthModal('Unlock the Studio control plane to send HTTP probe requests.');
+        return;
+      }
       if (res.ok) {
         const contentType = res.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {
@@ -2050,7 +2062,7 @@ export const LiveTester: React.FC = () => {
 
     for (let i = 0; i < totalRequests; i++) {
       try {
-        const res = await fetch('/api/c-server/request', {
+        const res = await studioFetch('/api/c-server/request', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2059,6 +2071,10 @@ export const LiveTester: React.FC = () => {
             headers: {},
           }),
         });
+        if (res.status === 401) {
+          openStudioAuthModal('Unlock the Studio control plane to run burst rate-limit tests.');
+          break;
+        }
         if (res.ok) {
           const data = await res.json();
           if (data.statusCode === 429) {
@@ -2267,12 +2283,12 @@ export const LiveTester: React.FC = () => {
 
             <div>
               <label className="block text-xs font-medium text-slate-400 mb-1">
-                Custom Headers (e.g. <code className="text-slate-300 font-mono">Authorization: Basic YWRtaW46c2hlX3NlY3JldDEyMw==</code>)
+                Custom Headers (e.g. <code className="text-slate-300 font-mono">Authorization: Basic &lt;base64(user:pass)&gt;</code>)
               </label>
               <textarea
                 value={customHeaders}
                 onChange={(e) => setCustomHeaders(e.target.value)}
-                placeholder="Authorization: Basic YWRtaW46c2hlX3NlY3JldDEyMw==&#10;Host: docs.local:8899"
+                placeholder="Host: docs.local:8899&#10;Authorization: Basic <base64(user:pass)>"
                 rows={4}
                 className="w-full bg-slate-950 border border-slate-800 rounded-md p-3 text-xs font-mono text-slate-200 placeholder-slate-600 focus:outline-none focus:border-emerald-500"
               />
