@@ -1876,6 +1876,54 @@ const PRESETS = [
     desc: 'Proves segal-bicat-http directed functorial univalence at epoch 40001.',
   },
   {
+    name: 'Derived Stack (/derived-stack-status)',
+    category: 'Phase 41',
+    method: 'GET',
+    path: '/derived-stack-status?json=1',
+    headers: {},
+    desc: 'Inspects derived algebraic-geometry etale descent optical routing stacks.',
+  },
+  {
+    name: 'Route Stack (/derived-stack/route)',
+    category: 'Phase 41',
+    method: 'GET',
+    path: '/derived-stack/route?stack=etale-derived-01&dim=12',
+    headers: {},
+    desc: 'Routes etale-derived-01 derived stack at cotangent dimension 12.',
+  },
+  {
+    name: 'Keldysh CTP (/keldysh-buf-status)',
+    category: 'Phase 41',
+    method: 'GET',
+    path: '/keldysh-buf-status?json=1',
+    headers: {},
+    desc: 'Inspects Schwinger-Keldysh closed-time-path zero-action optical contours.',
+  },
+  {
+    name: 'Buffer Contour (/keldysh-buf/buffer)',
+    category: 'Phase 41',
+    method: 'GET',
+    path: '/keldysh-buf/buffer?contour=1&action_fj=120',
+    headers: {},
+    desc: 'Buffers Keldysh CTP contour 1 within 120 fJ zero-action bound.',
+  },
+  {
+    name: 'Synth Diff (/synthetic-diff-status)',
+    category: 'Phase 41',
+    method: 'GET',
+    path: '/synthetic-diff-status?json=1',
+    headers: {},
+    desc: 'Inspects synthetic differential infinity-sheaf tangent-bundle proofs.',
+  },
+  {
+    name: 'Prove Synth Diff (/synthetic-diff/prove)',
+    category: 'Phase 41',
+    method: 'GET',
+    path: '/synthetic-diff/prove?bundle=kock-lawvere-http&epoch=41001',
+    headers: {},
+    desc: 'Proves kock-lawvere-http infinitesimal tangent bundle at epoch 41001.',
+  },
+  {
     name: 'Path Traversal Guard (/../../)',
     category: 'Security',
     method: 'GET',
@@ -2166,7 +2214,7 @@ export const LiveTester: React.FC = () => {
       <div className="space-y-2">
         <div className="flex items-center justify-between">
           <span className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-            SHE Production Engine Presets (Phases 1 - 40)
+            SHE Production Engine Presets (Phases 1 - 41)
           </span>
           <span className="text-[11px] text-slate-500 font-mono">Click to load request</span>
         </div>

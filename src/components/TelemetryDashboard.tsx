@@ -1500,6 +1500,63 @@ interface DirectedUnivSnapshot {
   categories: DirectedCatEntry[];
 }
 
+interface DerivedStackEntry {
+  stack_id: string;
+  cotangent_dim: number;
+  throughput_gbps: number;
+  state: string;
+}
+
+interface DerivedStackSnapshot {
+  module: string;
+  version: string;
+  fabric_id: string;
+  stacks_routed: number;
+  descent_faults: number;
+  last_cotangent_dim: number;
+  last_gbps: number;
+  last_stack_id: string;
+  stacks: DerivedStackEntry[];
+}
+
+interface KeldyshContourEntry {
+  contour_id: number;
+  action_fj: number;
+  rate_mpps: number;
+  state: string;
+}
+
+interface KeldyshBufSnapshot {
+  module: string;
+  version: string;
+  buffer_id: string;
+  contours_buffered: number;
+  action_anomalies: number;
+  last_contour_id: number;
+  last_action_fj: number;
+  last_rate_mpps: number;
+  contours: KeldyshContourEntry[];
+}
+
+interface SynthBundleEntry {
+  bundle_id: string;
+  epoch: number;
+  nilpotent_order: number;
+  proof_hex: string;
+}
+
+interface SyntheticDiffSnapshot {
+  module: string;
+  version: string;
+  prover_id: string;
+  bundles_proved: number;
+  tangent_faults: number;
+  last_epoch: number;
+  last_bundle_id: string;
+  last_proof_hex: string;
+  bundles: SynthBundleEntry[];
+}
+
 interface TelemetryPoint {
   ts: string;
   requests: number;
@@ -1627,6 +1684,9 @@ export const TelemetryDashboard: React.FC = () => {
   const [operadRouter, setOperadRouter] = useState<OperadRouterSnapshot | null>(null);
   const [hawkingPage, setHawkingPage] = useState<HawkingPageSnapshot | null>(null);
   const [directedUniv, setDirectedUniv] = useState<DirectedUnivSnapshot | null>(null);
+  const [derivedStack, setDerivedStack] = useState<DerivedStackSnapshot | null>(null);
+  const [keldyshBuf, setKeldyshBuf] = useState<KeldyshBufSnapshot | null>(null);
+  const [syntheticDiff, setSyntheticDiff] = useState<SyntheticDiffSnapshot | null>(null);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -1637,7 +1697,7 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async () => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes, snRes, bkRes, omRes, mrRes, saRes, mlRes, tqRes, syRes, cuRes, sgRes, ldRes, bgRes, opRes, hpRes, duRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes, snRes, bkRes, omRes, mrRes, saRes, mlRes, tqRes, syRes, cuRes, sgRes, ldRes, bgRes, opRes, hpRes, duRes, dsRes, kbRes, sdRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
@@ -1722,6 +1782,9 @@ export const TelemetryDashboard: React.FC = () => {
         queryCEngine<OperadRouterSnapshot>('/operad-router-status?json=1'),
         queryCEngine<HawkingPageSnapshot>('/hawking-page-status?json=1'),
         queryCEngine<DirectedUnivSnapshot>('/directed-univ-status?json=1'),
+        queryCEngine<DerivedStackSnapshot>('/derived-stack-status?json=1'),
+        queryCEngine<KeldyshBufSnapshot>('/keldysh-buf-status?json=1'),
+        queryCEngine<SyntheticDiffSnapshot>('/synthetic-diff-status?json=1'),
       ]);
 
       if (mRes.data) {
@@ -1824,6 +1887,9 @@ export const TelemetryDashboard: React.FC = () => {
       if (opRes.data) setOperadRouter(opRes.data);
       if (hpRes.data) setHawkingPage(hpRes.data);
       if (duRes.data) setDirectedUniv(duRes.data);
+      if (dsRes.data) setDerivedStack(dsRes.data);
+      if (kbRes.data) setKeldyshBuf(kbRes.data);
+      if (sdRes.data) setSyntheticDiff(sdRes.data);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -2381,6 +2447,25 @@ export const TelemetryDashboard: React.FC = () => {
     }
   };
 
+  const handleRunPhase41 = async () => {
+    setIsActionRunning(true);
+    try {
+      const [dsRes, kbRes, sdRes] = await Promise.all([
+        queryCEngine<{ stack_id: string; cotangent_dim: number; throughput_gbps: number }>('/derived-stack/route?stack=etale-derived-01&dim=12'),
+        queryCEngine<{ contour_id: number; action_fj: number; rate_mpps: number }>('/keldysh-buf/buffer?contour=1&action_fj=120'),
+        queryCEngine<{ bundle_id: string; epoch: number; proof_hex: string }>('/synthetic-diff/prove?bundle=kock-lawvere-http&epoch=41001'),
+      ]);
+      if (dsRes.data && kbRes.data && sdRes.data) {
+        setActionBanner(
+          `Derived ${dsRes.data.stack_id} d=${dsRes.data.cotangent_dim} (${(dsRes.data.throughput_gbps / 1000).toFixed(1)} Tbps) · Keldysh C#${kbRes.data.contour_id} ${kbRes.data.action_fj}fJ (${(kbRes.data.rate_mpps / 1000).toFixed(2)} Bpps) · SynthDiff ${sdRes.data.bundle_id} E#${sdRes.data.epoch} (${sdRes.data.proof_hex.slice(0, 12)}…)`
+        );
+      }
+      await fetchAllTelemetry();
+    } finally {
+      setIsActionRunning(false);
+    }
+  };
+
   const totalStatusResponses = metrics
     ? metrics.http_status_200 + metrics.http_status_401 + metrics.http_status_404 + metrics.http_status_429
     : 0;
@@ -2701,6 +2786,15 @@ export const TelemetryDashboard: React.FC = () => {
           >
             <Sparkles className="w-3.5 h-3.5" />
             <span>Operad · Hawking · Directed</span>
+          </button>
+
+          <button
+            onClick={handleRunPhase41}
+            disabled={isActionRunning}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-indigo-950 bg-indigo-300 hover:bg-indigo-200 rounded-md transition-colors disabled:opacity-50"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Derived · Keldysh · Diff</span>
           </button>
 
           <button
@@ -5474,6 +5568,101 @@ export const TelemetryDashboard: React.FC = () => {
                     </td>
                     <td className="px-4 py-2 text-right text-sky-300 truncate max-w-[160px]" title={ct.proof_hex}>
                       {ct.proof_hex.slice(0, 14)}…
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 41 Telemetry Row: Derived Stack & Keldysh CTP Buffer | Synthetic Differential Sheaf */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-indigo-400" />
+                <span>Derived Stack Mesh &amp; Schwinger-Keldysh Buffer</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {derivedStack?.fabric_id || 'SHE-DERIVED-STACK-V1'} · {keldyshBuf?.buffer_id || 'SHE-KELDYSH-CTP-V1'}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-indigo-300 bg-indigo-950/60 border border-indigo-800/60 px-2 py-0.5 rounded">
+              {derivedStack?.stacks_routed ?? 0} stacks / {keldyshBuf?.contours_buffered ?? 0} ctp
+            </span>
+          </div>
+          <div className="p-4 space-y-3 text-xs font-mono">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Derived Throughput</div>
+                <div className="text-indigo-300 font-bold tabular-nums">
+                  {((derivedStack?.last_gbps ?? 0) / 1000).toFixed(1)} Tbps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Keldysh Zero-Action</div>
+                <div className="text-emerald-300 font-bold tabular-nums">
+                  {((keldyshBuf?.last_rate_mpps ?? 0) / 1000).toFixed(2)} Bpps
+                </div>
+              </div>
+              <div className="bg-slate-950/60 border border-slate-800 rounded p-2">
+                <div className="text-[10px] text-slate-400">Descent Faults</div>
+                <div className="text-amber-300 font-bold tabular-nums">{derivedStack?.descent_faults ?? 0}</div>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              {(derivedStack?.stacks || []).map((st) => (
+                <div
+                  key={st.stack_id}
+                  className="flex items-center justify-between px-3 py-1.5 rounded bg-slate-950/50 border border-slate-800/70"
+                >
+                  <span className="text-indigo-300 font-semibold">{st.stack_id}</span>
+                  <span className="text-slate-300 tabular-nums">
+                    L={st.cotangent_dim} · {(st.throughput_gbps / 1000).toFixed(1)} Tbps
+                  </span>
+                  <span className="text-emerald-300 text-[11px]">{st.state}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-slate-900/60 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                <span>Synthetic Differential ∞-Sheaf Verifier</span>
+              </h3>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                {syntheticDiff?.prover_id || 'SHE-SYNTH-DIFF-V1'} · Tangent Faults: {syntheticDiff?.tangent_faults ?? 0}
+              </p>
+            </div>
+            <span className="text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2 py-0.5 rounded">
+              {syntheticDiff?.bundles_proved ?? 0} proved
+            </span>
+          </div>
+          <div className="overflow-x-auto flex-1">
+            <table className="w-full text-left border-collapse text-xs font-mono">
+              <thead>
+                <tr className="border-b border-slate-800 text-slate-400 text-[11px] uppercase bg-slate-950/40">
+                  <th className="px-4 py-2">Tangent Bundle ID</th>
+                  <th className="px-4 py-2">Epoch / D^k Order</th>
+                  <th className="px-4 py-2 text-right">Infinitesimal Proof</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(syntheticDiff?.bundles || []).map((bd) => (
+                  <tr key={bd.bundle_id} className="border-b border-slate-800/60 hover:bg-slate-800/30">
+                    <td className="px-4 py-2 text-emerald-300 font-bold">{bd.bundle_id}</td>
+                    <td className="px-4 py-2 text-slate-200 tabular-nums">
+                      E#{bd.epoch} · D^{bd.nilpotent_order}
+                    </td>
+                    <td className="px-4 py-2 text-right text-indigo-300 truncate max-w-[160px]" title={bd.proof_hex}>
+                      {bd.proof_hex.slice(0, 14)}…
                     </td>
                   </tr>
                 ))}

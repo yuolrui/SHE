@@ -94,6 +94,9 @@
 #include "modules/mod_operad_router.h"
 #include "modules/mod_hawking_page.h"
 #include "modules/mod_directed_univ.h"
+#include "modules/mod_derived_stack.h"
+#include "modules/mod_keldysh_buf.h"
+#include "modules/mod_synthetic_diff.h"
 
 static int g_tests_run = 0;
 static int g_tests_passed = 0;
@@ -556,6 +559,18 @@ static void test_config_loader_and_plugins(void) {
     char du_hex[65] = {0};
     SHE_TEST_ASSERT(she_directed_univalence_prove("segal-bicat-http", 40001ULL, du_hex, sizeof(du_hex)) == 0 && strlen(du_hex) == 64, "Directed Univ proves segal-bicat-http epoch 40001 with 64-hex proof");
     SHE_TEST_ASSERT(she_directed_univalence_prove("nonmonotone-cycle-paradox", 0ULL, du_hex, sizeof(du_hex)) != 0, "chaos: Directed Univ blocks nonmonotone/cycle functor or epoch=0");
+
+    uint64_t ds_gbps = 0ULL;
+    SHE_TEST_ASSERT(she_derived_stack_route("etale-derived-01", 12U, &ds_gbps) == 0 && ds_gbps >= 30000ULL, "Derived Stack routes etale-derived-01 dim 12 with >= 30000 Gbps");
+    SHE_TEST_ASSERT(she_derived_stack_route("nondescent-singular-rogue", 0U, &ds_gbps) != 0, "chaos: Derived Stack traps nondescent/singular stack or dim=0");
+
+    uint64_t kb_mpps = 0ULL;
+    SHE_TEST_ASSERT(she_keldysh_buffer(1U, 120U, &kb_mpps) == 0 && kb_mpps >= 2800ULL, "Keldysh Buf buffers contour 1 at 120 fJ with >= 2800 Mpps zero-action rate");
+    SHE_TEST_ASSERT(she_keldysh_buffer(99U, 0U, &kb_mpps) != 0, "chaos: Keldysh Buf rejects out-of-range contour or zero action_fj");
+
+    char sd_hex[65] = {0};
+    SHE_TEST_ASSERT(she_synthetic_diff_prove("kock-lawvere-http", 41001ULL, sd_hex, sizeof(sd_hex)) == 0 && strlen(sd_hex) == 64, "Synthetic Diff proves kock-lawvere-http epoch 41001 with 64-hex proof");
+    SHE_TEST_ASSERT(she_synthetic_diff_prove("nonnilpotent-torsion-paradox", 0ULL, sd_hex, sizeof(sd_hex)) != 0, "chaos: Synthetic Diff blocks nonnilpotent/torsion sheaf or epoch=0");
 }
 
 int main(void) {
