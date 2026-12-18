@@ -8,26 +8,13 @@
 #include <stdlib.h>
 
 static SSL_CTX *g_ssl_ctx = NULL;
+static int g_ssl_cert_loaded = 0;
 
 static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
                           const unsigned char *in, unsigned int inlen, void *arg) {
     (void)ssl;
     (void)arg;
-    /* Client advertises protocols: look for "h2" then "http/1.1" */
     unsigned int i = 0;
-    while (i < inlen) {
-        unsigned char len = in[i++];
-        if (i + len > inlen) break;
-        if (len == 2 && memcmp(&in[i], "h2", 2) == 0) {
-            *out = &in[i];
-            *outlen = 2;
-            return SSL_TLSEXT_ERR_OK;
-        }
-        i += len;
-    }
-    
-    /* Default to http/1.1 */
-    i = 0;
     while (i < inlen) {
         unsigned char len = in[i++];
         if (i + len > inlen) break;
@@ -38,7 +25,6 @@ static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *ou
         }
         i += len;
     }
-    
     return SSL_TLSEXT_ERR_NOACK;
 }
 
@@ -52,6 +38,7 @@ static she_handler_t mod_ssl_init(she_server_t *srv, she_plugin_t *p) {
     
     const SSL_METHOD *method = TLS_server_method();
     g_ssl_ctx = SSL_CTX_new(method);
+    g_ssl_cert_loaded = 0;
     if (!g_ssl_ctx) {
         fprintf(stderr, "[WARN] mod_ssl: Failed to initialize OpenSSL SSL_CTX\n");
         return SHE_HANDLER_GO_ON;
@@ -59,12 +46,14 @@ static she_handler_t mod_ssl_init(she_server_t *srv, she_plugin_t *p) {
     
     /* Enforce modern TLS: Minimum TLS 1.2, preferred TLS 1.3 */
     SSL_CTX_set_min_proto_version(g_ssl_ctx, TLS1_2_VERSION);
+    SSL_CTX_set_options(g_ssl_ctx, SSL_OP_NO_COMPRESSION | SSL_OP_CIPHER_SERVER_PREFERENCE);
+    SSL_CTX_set_mode(g_ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     
     /* Configure TLS 1.3 Ciphersuites */
     SSL_CTX_set_ciphersuites(g_ssl_ctx, 
         "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256");
         
-    /* Configure ALPN callback for HTTP/2 and HTTP/1.1 */
+    /* Configure ALPN callback for HTTP/1.1 */
     SSL_CTX_set_alpn_select_cb(g_ssl_ctx, alpn_select_cb, NULL);
     
     return SHE_HANDLER_GO_ON;
@@ -73,6 +62,7 @@ static she_handler_t mod_ssl_init(she_server_t *srv, she_plugin_t *p) {
 static she_handler_t mod_ssl_cleanup(she_server_t *srv, she_plugin_t *p) {
     (void)srv;
     (void)p;
+    g_ssl_cert_loaded = 0;
     if (g_ssl_ctx) {
         SSL_CTX_free(g_ssl_ctx);
         g_ssl_ctx = NULL;
@@ -82,6 +72,37 @@ static she_handler_t mod_ssl_cleanup(she_server_t *srv, she_plugin_t *p) {
 
 SSL_CTX *she_ssl_get_context(void) {
     return g_ssl_ctx;
+}
+
+int she_ssl_configure(const she_server_config_t *cfg) {
+    g_ssl_cert_loaded = 0;
+    if (!g_ssl_ctx) return -1;
+    if (!cfg || !cfg->ssl_enabled) return 0;
+
+    if (!cfg->ssl_cert_file[0] || !cfg->ssl_key_file[0]) {
+        fprintf(stderr, "[ERROR] mod_ssl: ssl.enable=1 requires ssl.cert and ssl.key PEM files\n");
+        return -1;
+    }
+    if (SSL_CTX_use_certificate_chain_file(g_ssl_ctx, cfg->ssl_cert_file) != 1) {
+        fprintf(stderr, "[ERROR] mod_ssl: Failed to load certificate file '%s'\n", cfg->ssl_cert_file);
+        ERR_print_errors_fp(stderr);
+        return -1;
+    }
+    if (SSL_CTX_use_PrivateKey_file(g_ssl_ctx, cfg->ssl_key_file, SSL_FILETYPE_PEM) != 1) {
+        fprintf(stderr, "[ERROR] mod_ssl: Failed to load private key file '%s'\n", cfg->ssl_key_file);
+        ERR_print_errors_fp(stderr);
+        return -1;
+    }
+    if (SSL_CTX_check_private_key(g_ssl_ctx) != 1) {
+        fprintf(stderr, "[ERROR] mod_ssl: Private key does not match certificate public key\n");
+        return -1;
+    }
+    g_ssl_cert_loaded = 1;
+    return 0;
+}
+
+int she_ssl_is_ready(void) {
+    return (g_ssl_ctx != NULL && g_ssl_cert_loaded);
 }
 
 static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_t *con, void *p_data) {
@@ -104,24 +125,38 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
         char body[2048];
         int body_len;
         
+        int listener_tls = (srv && srv->tls_active) ? 1 : 0;
+        int tls_port = listener_tls
+            ? (srv->config.ssl_tls_port > 0 ? srv->config.ssl_tls_port : srv->config.port)
+            : 0;
+        int conn_tls = (con->is_tls) ? 1 : 0;
+
         if (is_json) {
             body_len = snprintf(body, sizeof(body),
                 "{\n"
                 "  \"module\": \"mod_ssl\",\n"
                 "  \"status\": \"%s\",\n"
-                "  \"listener_tls\": false,\n"
-                "  \"tls_termination\": \"external-https-reverse-proxy\",\n"
+                "  \"listener_tls\": %s,\n"
+                "  \"tls_port\": %d,\n"
+                "  \"cert_loaded\": %s,\n"
+                "  \"connection_encrypted\": %s,\n"
+                "  \"tls_termination\": \"%s\",\n"
                 "  \"openssl_version\": \"%s\",\n"
                 "  \"min_tls_version\": \"TLSv1.2\",\n"
                 "  \"max_tls_version\": \"TLSv1.3\",\n"
-                "  \"alpn_protocols\": [\"h2\", \"http/1.1\"],\n"
+                "  \"alpn_protocols\": [\"http/1.1\"],\n"
                 "  \"tls13_ciphers\": [\n"
                 "    \"TLS_AES_256_GCM_SHA384\",\n"
                 "    \"TLS_CHACHA20_POLY1305_SHA256\",\n"
                 "    \"TLS_AES_128_GCM_SHA256\"\n"
                 "  ]\n"
                 "}\n",
-                g_ssl_ctx ? "context_ready_plaintext_listener" : "disabled",
+                listener_tls ? "active_native_tls" : (g_ssl_ctx ? "context_ready_plaintext_listener" : "disabled"),
+                listener_tls ? "true" : "false",
+                tls_port,
+                g_ssl_cert_loaded ? "true" : "false",
+                conn_tls ? "true" : "false",
+                listener_tls ? "native-openssl" : "external-https-reverse-proxy",
                 OpenSSL_version(OPENSSL_VERSION));
         } else {
             body_len = snprintf(body, sizeof(body),
@@ -134,22 +169,25 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 "  .badge{background:#064e3b;color:#6ee7b7;padding:3px 8px;border-radius:4px;font-size:11px;font-weight:bold;}\n"
                 "</style></head>\n"
                 "<body><div class=\"card\">\n"
-                "  <span class=\"badge\">TLS CONTEXT READY · EXTERNAL PROXY TERMINATION</span>\n"
+                "  <span class=\"badge\">%s</span>\n"
                 "  <h2>SHE Transport Layer Security Subsystem (mod_ssl)</h2>\n"
                 "  <pre>"
                 "Engine:             %s\n"
                 "OpenSSL Version:    %s\n"
-                "Listener Mode:      Plaintext HTTP/1.1 (terminate TLS at HTTPS reverse proxy for Basic Auth)\n"
+                "Listener Mode:      %s (TLS port: %d)\n"
                 "Supported Versions: TLSv1.2, TLSv1.3\n"
-                "ALPN Protocols:     h2, http/1.1\n"
+                "ALPN Protocols:     http/1.1\n"
                 "TLS 1.3 Ciphers:    TLS_AES_256_GCM_SHA384\n"
                 "                    TLS_CHACHA20_POLY1305_SHA256\n"
                 "                    TLS_AES_128_GCM_SHA256\n"
                 "</pre>\n"
                 "  <p><a href=\"/ssl-status?json=1\" style=\"color:#10b981;\">View JSON Security Telemetry</a></p>\n"
                 "</div></body></html>\n",
+                listener_tls ? "NATIVE OPENSSL TLS 1.3 ACTIVE" : "TLS CONTEXT READY · EXTERNAL PROXY TERMINATION",
                 srv->config.server_tag,
-                OpenSSL_version(OPENSSL_VERSION));
+                OpenSSL_version(OPENSSL_VERSION),
+                listener_tls ? "Native OpenSSL HTTPS" : "Plaintext HTTP/1.1 (terminate TLS at HTTPS reverse proxy for Basic Auth)",
+                tls_port);
         }
         
         she_buffer_append_printf(con->response_headers,

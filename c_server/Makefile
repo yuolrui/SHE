@@ -26,7 +26,7 @@ OBJS = $(patsubst src/%.c, $(BUILD_DIR)/%.o, $(SRCS))
 LIB_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/%.o, $(LIB_SRCS))
 DEPS = $(OBJS:.o=.d)
 
-.PHONY: all clean run test asan
+.PHONY: all clean run test asan e2e
 
 all: $(TARGET) $(COMPAT_TARGET)
 
@@ -64,4 +64,8 @@ asan: $(LIB_SRCS) $(TEST_SRC)
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -Wall -Wextra -g -O1 -fsanitize=address,undefined -D_GNU_SOURCE -std=c11 $(INCLUDES) -o $(ASAN_BIN) $(LIB_SRCS) $(TEST_SRC) $(LDFLAGS)
 	ASAN_OPTIONS=detect_leaks=1 ./$(ASAN_BIN)
+
+e2e: $(TARGET)
+	python3 tests/e2e_test.py
+
 

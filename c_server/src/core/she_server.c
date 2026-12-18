@@ -133,13 +133,12 @@
 
 she_server_t *g_she_server = NULL;
 
-static void she_server_accept_handler(void *context, int revents) {
-    she_server_t *srv = (she_server_t *)context;
-    if (!srv || !(revents & SHE_FDEVENT_IN)) return;
+static void she_server_accept_loop(she_server_t *srv, int listen_fd, int is_tls) {
+    if (!srv || listen_fd < 0) return;
     
     while (1) {
         struct sockaddr_in client_addr;
-        int client_fd = she_net_accept_client(srv->srv_socket, &client_addr);
+        int client_fd = she_net_accept_client(listen_fd, &client_addr);
         if (client_fd < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;
@@ -163,6 +162,24 @@ static void she_server_accept_handler(void *context, int revents) {
             continue;
         }
         
+        if (is_tls) {
+            SSL_CTX *ctx = she_ssl_get_context();
+            if (!ctx || !she_ssl_is_ready()) {
+                she_connection_free(con);
+                close(client_fd);
+                continue;
+            }
+            con->ssl = SSL_new(ctx);
+            if (!con->ssl || SSL_set_fd(con->ssl, client_fd) != 1) {
+                she_connection_free(con);
+                close(client_fd);
+                continue;
+            }
+            SSL_set_accept_state(con->ssl);
+            con->is_tls = 1;
+            con->tls_handshake_done = 0;
+        }
+
         con->keep_alive_max_requests = srv->config.max_keepalive_requests;
         
         srv->fd_to_con[client_fd] = con;
@@ -176,6 +193,18 @@ static void she_server_accept_handler(void *context, int revents) {
         
         she_connection_state_machine(srv, con);
     }
+}
+
+static void she_server_accept_handler(void *context, int revents) {
+    she_server_t *srv = (she_server_t *)context;
+    if (!srv || !(revents & SHE_FDEVENT_IN)) return;
+    she_server_accept_loop(srv, srv->srv_socket, srv->tls_active && srv->config.ssl_tls_port <= 0);
+}
+
+static void she_server_accept_tls_handler(void *context, int revents) {
+    she_server_t *srv = (she_server_t *)context;
+    if (!srv || !(revents & SHE_FDEVENT_IN)) return;
+    she_server_accept_loop(srv, srv->tls_socket, 1);
 }
 
 she_server_t *she_server_init(const she_server_config_t *cfg) {
@@ -204,6 +233,8 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
     }
     
     srv->srv_socket = -1;
+    srv->tls_socket = -1;
+    srv->tls_active = 0;
     srv->max_con_fds = srv->config.max_connections + 64;
     
     srv->ev = she_fdevent_init(srv->max_con_fds);
@@ -385,6 +416,15 @@ void she_server_free(she_server_t *srv) {
 
 int she_server_start(she_server_t *srv) {
     if (!srv) return -1;
+
+    srv->tls_active = 0;
+    if (srv->config.ssl_enabled) {
+        if (she_ssl_configure(&srv->config) != 0 || !she_ssl_is_ready()) {
+            fprintf(stderr, "[ERROR] TLS enabled but OpenSSL certificate/key configuration failed\n");
+            return -1;
+        }
+        srv->tls_active = 1;
+    }
     
     srv->srv_socket = she_net_create_server_socket(
         srv->config.bind_ip, 
@@ -406,11 +446,41 @@ int she_server_start(she_server_t *srv) {
     }
     
     she_fdevent_event_set(srv->ev, srv->srv_socket, SHE_FDEVENT_IN);
+
+    if (srv->tls_active && srv->config.ssl_tls_port > 0) {
+        srv->tls_socket = she_net_create_server_socket(
+            srv->config.bind_ip,
+            srv->config.ssl_tls_port,
+            srv->config.max_connections
+        );
+        if (srv->tls_socket < 0) {
+            fprintf(stderr, "[ERROR] Failed to bind TLS socket to %s:%d (errno: %s)\n",
+                    srv->config.bind_ip, srv->config.ssl_tls_port, strerror(errno));
+            she_server_stop(srv);
+            return -1;
+        }
+        if (she_fdevent_register(srv->ev, srv->tls_socket, she_server_accept_tls_handler, srv) != 0) {
+            fprintf(stderr, "[ERROR] Failed to register TLS server socket with fdevent\n");
+            she_server_stop(srv);
+            return -1;
+        }
+        she_fdevent_event_set(srv->ev, srv->tls_socket, SHE_FDEVENT_IN);
+    }
+
     srv->is_running = 1;
     
     if (srv->config.verbose) {
-        printf("[INFO] SHE (Secure HTTP Engine) listening on %s:%d (docroot: %s)\n",
-               srv->config.bind_ip, srv->config.port, srv->config.document_root);
+        if (srv->tls_active && srv->config.ssl_tls_port > 0) {
+            printf("[INFO] SHE (Secure HTTP Engine) listening on %s:%d (HTTP) and %s:%d (HTTPS TLS) (docroot: %s)\n",
+                   srv->config.bind_ip, srv->config.port,
+                   srv->config.bind_ip, srv->config.ssl_tls_port,
+                   srv->config.document_root);
+        } else {
+            printf("[INFO] SHE (Secure HTTP Engine) listening on %s:%d (%s) (docroot: %s)\n",
+                   srv->config.bind_ip, srv->config.port,
+                   srv->tls_active ? "HTTPS TLS" : "HTTP",
+                   srv->config.document_root);
+        }
     }
     
     return 0;
@@ -424,6 +494,11 @@ void she_server_stop(she_server_t *srv) {
         she_fdevent_unregister(srv->ev, srv->srv_socket);
         close(srv->srv_socket);
         srv->srv_socket = -1;
+    }
+    if (srv->tls_socket >= 0) {
+        she_fdevent_unregister(srv->ev, srv->tls_socket);
+        close(srv->tls_socket);
+        srv->tls_socket = -1;
     }
 }
 
@@ -455,7 +530,10 @@ static void she_server_check_timeouts(she_server_t *srv) {
     for (int i = 0; i < srv->max_con_fds; i++) {
         she_connection_t *con = srv->fd_to_con[i];
         if (!con) continue;
-        if (con->state == SHE_CON_STATE_READ &&
+        if (con->is_tls && !con->tls_handshake_done &&
+            (now - con->request_start_time) >= read_limit) {
+            she_server_close_connection(srv, con);
+        } else if (con->state == SHE_CON_STATE_READ &&
             !she_buffer_is_empty(con->read_buf) &&
             (now - con->request_start_time) >= read_limit) {
             /* Slowloris mitigation: respond 408 Request Timeout and close partial requests */
@@ -464,8 +542,12 @@ static void she_server_check_timeouts(she_server_t *srv) {
                 "Content-Length: 0\r\n"
                 "Connection: close\r\n"
                 "\r\n";
-            ssize_t ignored = send(con->fd, resp_408, sizeof(resp_408) - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
-            (void)ignored;
+            if (con->ssl) {
+                (void)SSL_write(con->ssl, resp_408, (int)(sizeof(resp_408) - 1));
+            } else {
+                ssize_t ignored = send(con->fd, resp_408, sizeof(resp_408) - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+                (void)ignored;
+            }
             she_server_close_connection(srv, con);
         } else if ((now - con->state_timestamp) >= idle_limit) {
             she_server_close_connection(srv, con);
@@ -508,6 +590,11 @@ int she_server_drain_connections(she_server_t *srv, int max_wait_ms) {
         she_fdevent_unregister(srv->ev, srv->srv_socket);
         close(srv->srv_socket);
         srv->srv_socket = -1;
+    }
+    if (srv->tls_socket >= 0) {
+        she_fdevent_unregister(srv->ev, srv->tls_socket);
+        close(srv->tls_socket);
+        srv->tls_socket = -1;
     }
     int elapsed = 0;
     const int step_ms = 25;

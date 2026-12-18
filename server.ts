@@ -357,6 +357,7 @@ app.get('/api/c-server/status', (req, res) => {
     port: C_SERVER_PORT,
     uptime,
     docRoot: C_SERVER_WWW,
+    cAuthConfigured: Boolean(process.env.SHE_AUTH_USER && process.env.SHE_AUTH_PASS),
     logs: cServerLogs.slice(-50),
   });
 });
@@ -421,7 +422,11 @@ app.post('/api/c-server/compile', requireStudioAuth, (_req, res) => {
 });
 
 app.post('/api/c-server/request', requireStudioAuth, async (req, res) => {
-  const { method = 'GET', path: reqPath = '/', headers = {}, body = '' } = req.body;
+  const { method = 'GET', path: reqPath = '/', headers = {}, body = '', useServerAuth = false } = req.body || {};
+
+  if (typeof reqPath !== 'string' || !reqPath.startsWith('/')) {
+    return res.status(400).json({ error: 'Invalid request path' });
+  }
 
   // Auto-start if stopped
   if (!cServerProcess || cServerProcess.killed) {
@@ -429,16 +434,28 @@ app.post('/api/c-server/request', requireStudioAuth, async (req, res) => {
   }
 
   const startTime = process.hrtime();
+  const outboundHeaders: Record<string, string> = {
+    'User-Agent': 'she-workbench/1.0',
+  };
+  if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+    for (const [k, v] of Object.entries(headers)) {
+      if (typeof v === 'string' && !/[\r\n]/.test(k) && !/[\r\n]/.test(v)) {
+        outboundHeaders[k] = v;
+      }
+    }
+  }
+  const hasExplicitAuth = Object.keys(outboundHeaders).some((k) => k.toLowerCase() === 'authorization');
+  if (useServerAuth === true && !hasExplicitAuth && process.env.SHE_AUTH_USER && process.env.SHE_AUTH_PASS) {
+    const basic = Buffer.from(`${process.env.SHE_AUTH_USER}:${process.env.SHE_AUTH_PASS}`).toString('base64');
+    outboundHeaders.Authorization = `Basic ${basic}`;
+  }
 
   const options: http.RequestOptions = {
     hostname: '127.0.0.1',
     port: C_SERVER_PORT,
     path: reqPath,
-    method: method.toUpperCase(),
-    headers: {
-      'User-Agent': 'she-workbench/1.0',
-      ...headers,
-    },
+    method: typeof method === 'string' ? method.toUpperCase() : 'GET',
+    headers: outboundHeaders,
     timeout: 3000,
   };
 

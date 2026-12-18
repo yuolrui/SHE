@@ -26,6 +26,7 @@ static void print_usage(const char *prog) {
     printf("Options:\n");
     printf("  -c <conf>         Configuration file path (e.g. she.conf)\n");
     printf("  -p <port>         Listen port (default: 8899)\n");
+    printf("  -S <tls_port>     Dedicated HTTPS TLS listener port (requires ssl.cert & ssl.key)\n");
     printf("  -b <ip>           Bind IP address (default: 0.0.0.0)\n");
     printf("  -d <dir>          Document root directory (default: ./www)\n");
     printf("  -w <workers>      Worker process count with SO_REUSEPORT (default: 1)\n");
@@ -100,10 +101,14 @@ int main(int argc, char *argv[]) {
     }
 
     int opt;
-    while ((opt = getopt(argc, argv, "c:p:b:d:w:k:r:m:vh")) != -1) {
+    while ((opt = getopt(argc, argv, "c:p:S:b:d:w:k:r:m:vh")) != -1) {
         switch (opt) {
             case 'c': break; /* already loaded above */
             case 'p': config.port = atoi(optarg); break;
+            case 'S':
+                config.ssl_tls_port = atoi(optarg);
+                if (config.ssl_tls_port > 0) config.ssl_enabled = 1;
+                break;
             case 'b': strncpy(config.bind_ip, optarg, sizeof(config.bind_ip) - 1); break;
             case 'd': strncpy(config.document_root, optarg, sizeof(config.document_root) - 1); break;
             case 'w': config.workers = atoi(optarg); break;
@@ -143,7 +148,13 @@ int main(int argc, char *argv[]) {
     printf(" Basic Auth:      Active (%s, %s)\n",
            config.auth_path,
            (config.auth_user[0] && config.auth_pass[0]) ? "credentials configured" : "fail-closed until configured");
-    printf(" TLS Transport:   Plaintext HTTP/1.1 listener (terminate TLS via HTTPS reverse proxy for Basic Auth)\n");
+    if (config.ssl_enabled && config.ssl_cert_file[0] && config.ssl_key_file[0]) {
+        printf(" TLS Transport:   Native OpenSSL TLS 1.2/1.3 enabled (port: %d, cert: %s)\n",
+               config.ssl_tls_port > 0 ? config.ssl_tls_port : config.port,
+               config.ssl_cert_file);
+    } else {
+        printf(" TLS Transport:   Plaintext HTTP/1.1 listener (terminate TLS via HTTPS reverse proxy or configure ssl.enable + ssl.cert/key)\n");
+    }
     printf(" Virtual Hosts:   Active (docs.local, api.local, secure.local)\n");
     printf(" FastCGI Gateway: Active (/fastcgi, FastCGI 1.0 upstream client)\n");
     printf(" Gzip Deflate:    Active (RFC 1952 dynamic compression via zlib)\n");

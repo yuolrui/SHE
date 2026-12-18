@@ -100,6 +100,14 @@ int she_config_load_file(she_server_config_t *cfg, const char *filepath) {
             strncpy(cfg->proxy_path, val, sizeof(cfg->proxy_path) - 1);
         } else if (strcmp(key, "proxy.backend") == 0) {
             strncpy(cfg->proxy_backend, val, sizeof(cfg->proxy_backend) - 1);
+        } else if (strcmp(key, "ssl.enable") == 0) {
+            cfg->ssl_enabled = atoi(val);
+        } else if (strcmp(key, "ssl.tls-port") == 0) {
+            cfg->ssl_tls_port = atoi(val);
+        } else if (strcmp(key, "ssl.cert") == 0) {
+            snprintf(cfg->ssl_cert_file, sizeof(cfg->ssl_cert_file), "%s", val);
+        } else if (strcmp(key, "ssl.key") == 0) {
+            snprintf(cfg->ssl_key_file, sizeof(cfg->ssl_key_file), "%s", val);
         }
     }
     

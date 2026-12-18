@@ -56,7 +56,10 @@ int she_chunkqueue_append_file(she_chunkqueue_t *cq, int fd, off_t offset, off_t
 int she_chunkqueue_is_empty(const she_chunkqueue_t *cq);
 off_t she_chunkqueue_length(const she_chunkqueue_t *cq);
 
+#include <openssl/ssl.h>
+
 ssize_t she_chunkqueue_write_chunk_to_socket(she_chunkqueue_t *cq, int socket_fd);
+ssize_t she_chunkqueue_write_chunk_ssl(she_chunkqueue_t *cq, SSL *ssl, int *want_read);
 
 /* Compatibility macros */
 #define chunkqueue_init she_chunkqueue_init

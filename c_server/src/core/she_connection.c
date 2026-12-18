@@ -45,6 +45,9 @@ she_connection_t *she_connection_init(int client_fd, struct sockaddr_in *client_
     con->keep_alive_max_requests = 100;
     con->request_count = 0;
     con->auth_verified = 0;
+    con->ssl = NULL;
+    con->is_tls = 0;
+    con->tls_handshake_done = 0;
     con->bytes_sent = 0;
     
     con->next = NULL;
@@ -76,6 +79,11 @@ static void she_connection_prepare_next_request(she_connection_t *con) {
 
 void she_connection_free(she_connection_t *con) {
     if (!con) return;
+    if (con->ssl) {
+        SSL_shutdown(con->ssl);
+        SSL_free(con->ssl);
+        con->ssl = NULL;
+    }
     if (con->read_buf) she_buffer_free(con->read_buf);
     she_http_request_free(&con->request);
     if (con->response_headers) she_buffer_free(con->response_headers);
@@ -213,6 +221,25 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
         
         switch (con->state) {
             case SHE_CON_STATE_CONNECT: {
+                if (con->is_tls && con->ssl && !con->tls_handshake_done) {
+                    int rc = SSL_accept(con->ssl);
+                    if (rc == 1) {
+                        con->tls_handshake_done = 1;
+                        con->state = SHE_CON_STATE_REQUEST_START;
+                    } else {
+                        int err = SSL_get_error(con->ssl, rc);
+                        if (err == SSL_ERROR_WANT_READ) {
+                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
+                            done = 1;
+                        } else if (err == SSL_ERROR_WANT_WRITE) {
+                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
+                            done = 1;
+                        } else {
+                            con->state = SHE_CON_STATE_ERROR;
+                        }
+                    }
+                    break;
+                }
                 con->state = SHE_CON_STATE_REQUEST_START;
                 break;
             }
@@ -221,7 +248,7 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                 she_connection_prepare_next_request(con);
                 con->state = SHE_CON_STATE_READ;
                 /* If pipelined bytes are already in read_buf, parse without blocking on epoll */
-                if (!she_buffer_is_empty(con->read_buf)) {
+                if (!she_buffer_is_empty(con->read_buf) || (con->ssl && SSL_pending(con->ssl) > 0)) {
                     break;
                 }
                 she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
@@ -230,12 +257,39 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
             }
             
             case SHE_CON_STATE_READ: {
+                int want_write_on_read = 0;
                 if (she_buffer_is_empty(con->read_buf)) {
                     char buf[SHE_READ_CHUNK_SIZE];
-                    ssize_t bytes = recv(con->fd, buf, sizeof(buf), 0);
+                    ssize_t bytes = 0;
+                    if (con->ssl) {
+                        int r = SSL_read(con->ssl, buf, (int)sizeof(buf));
+                        if (r > 0) {
+                            bytes = r;
+                        } else {
+                            int err = SSL_get_error(con->ssl, r);
+                            if (err == SSL_ERROR_ZERO_RETURN) {
+                                bytes = 0;
+                            } else if (err == SSL_ERROR_WANT_READ) {
+                                bytes = -1;
+                                errno = EAGAIN;
+                            } else if (err == SSL_ERROR_WANT_WRITE) {
+                                bytes = -1;
+                                errno = EAGAIN;
+                                want_write_on_read = 1;
+                            } else {
+                                bytes = -1;
+                                errno = EIO;
+                            }
+                        }
+                    } else {
+                        bytes = recv(con->fd, buf, sizeof(buf), 0);
+                    }
                     
                     if (bytes < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            if (want_write_on_read) {
+                                she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
+                            }
                             done = 1;
                             break;
                         }
@@ -250,9 +304,29 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     con->request_start_time = time(NULL);
                     she_buffer_append_string_len(con->read_buf, buf, (size_t)bytes);
                 } else {
-                    /* Drain any additional available socket bytes without blocking if first parse incomplete */
+                    /* Drain any additional available socket/TLS bytes without blocking if first parse incomplete */
                     char buf[SHE_READ_CHUNK_SIZE];
-                    ssize_t bytes = recv(con->fd, buf, sizeof(buf), 0);
+                    ssize_t bytes = 0;
+                    if (con->ssl) {
+                        int r = SSL_read(con->ssl, buf, (int)sizeof(buf));
+                        if (r > 0) {
+                            bytes = r;
+                        } else {
+                            int err = SSL_get_error(con->ssl, r);
+                            if (err == SSL_ERROR_ZERO_RETURN) {
+                                bytes = 0;
+                            } else if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                                bytes = -1;
+                                errno = EAGAIN;
+                                if (err == SSL_ERROR_WANT_WRITE) want_write_on_read = 1;
+                            } else {
+                                bytes = -1;
+                                errno = EIO;
+                            }
+                        }
+                    } else {
+                        bytes = recv(con->fd, buf, sizeof(buf), 0);
+                    }
                     if (bytes > 0) {
                         srv->stats.bytes_read += bytes;
                         she_buffer_append_string_len(con->read_buf, buf, (size_t)bytes);
@@ -260,6 +334,16 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                         con->keep_alive = 0;
                     } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
                         con->state = SHE_CON_STATE_ERROR;
+                        break;
+                    }
+                }
+                while (con->ssl && SSL_pending(con->ssl) > 0 && she_buffer_len(con->read_buf) < 65536) {
+                    char extra[SHE_READ_CHUNK_SIZE];
+                    int r = SSL_read(con->ssl, extra, (int)sizeof(extra));
+                    if (r > 0) {
+                        srv->stats.bytes_read += r;
+                        she_buffer_append_string_len(con->read_buf, extra, (size_t)r);
+                    } else {
                         break;
                     }
                 }
@@ -658,7 +742,10 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
             }
             
             case SHE_CON_STATE_WRITE: {
-                ssize_t w = she_chunkqueue_write_chunk_to_socket(con->write_queue, con->fd);
+                int want_read = 0;
+                ssize_t w = con->ssl
+                    ? she_chunkqueue_write_chunk_ssl(con->write_queue, con->ssl, &want_read)
+                    : she_chunkqueue_write_chunk_to_socket(con->write_queue, con->fd);
                 if (w > 0) {
                     con->bytes_sent += w;
                     srv->stats.bytes_written += w;
@@ -667,6 +754,11 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                 if (she_chunkqueue_is_empty(con->write_queue)) {
                     con->state = SHE_CON_STATE_RESPONSE_END;
                 } else if (w == -1) {
+                    if (want_read) {
+                        she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
+                    } else {
+                        she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
+                    }
                     done = 1;
                 } else if (w == -2) {
                     con->state = SHE_CON_STATE_ERROR;

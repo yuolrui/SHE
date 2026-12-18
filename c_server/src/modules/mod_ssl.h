@@ -13,8 +13,12 @@
  * 3. ALPN (Application-Layer Protocol Negotiation) for "h2" and "http/1.1"
  * 4. Runtime certificate and cryptographic status telemetry (/ssl-status)
  */
+#include "core/she_server.h"
+
 she_plugin_t *mod_ssl_plugin_init(void);
 
 SSL_CTX *she_ssl_get_context(void);
+int she_ssl_configure(const she_server_config_t *cfg);
+int she_ssl_is_ready(void);
 
 #endif /* MOD_SSL_H */

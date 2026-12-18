@@ -1581,15 +1581,26 @@ function formatDuration(sec: number): string {
   return `${s}s`;
 }
 
-async function queryCEngine<T>(reqPath: string): Promise<{ data: T | null; latencyMs: number; unauthorized?: boolean }> {
+// Session-only Basic Auth override for port 8899 (strictly held in JS memory; never written to browser storage)
+let inMemoryEngineBasicAuth: string | null = null;
+
+async function queryCEngine<T>(
+  reqPath: string,
+): Promise<{ data: T | null; latencyMs: number; unauthorized?: boolean; cAuthRequired?: boolean; rateLimited?: boolean }> {
+  const headers: Record<string, string> = {};
+  if (inMemoryEngineBasicAuth) {
+    headers.Authorization = inMemoryEngineBasicAuth;
+  }
   const res = await studioFetch('/api/c-server/request', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ method: 'GET', path: reqPath, headers: {} }),
+    body: JSON.stringify({ method: 'GET', path: reqPath, headers, useServerAuth: true }),
   });
   if (res.status === 401) return { data: null, latencyMs: 0, unauthorized: true };
   if (!res.ok) return { data: null, latencyMs: 0 };
   const payload = await res.json();
+  if (payload?.statusCode === 401) return { data: null, latencyMs: 0, cAuthRequired: true };
+  if (payload?.statusCode === 429) return { data: null, latencyMs: 0, rateLimited: true };
   if (!payload || typeof payload.body !== 'string') return { data: null, latencyMs: 0 };
   try {
     return {
@@ -1598,6 +1609,15 @@ async function queryCEngine<T>(reqPath: string): Promise<{ data: T | null; laten
     };
   } catch {
     return { data: null, latencyMs: 0 };
+  }
+}
+
+async function runPacedQueries(tasks: Array<() => Promise<void>>, chunkSize = 10, pauseMs = 320): Promise<void> {
+  for (let i = 0; i < tasks.length; i += chunkSize) {
+    await Promise.all(tasks.slice(i, i + chunkSize).map((fn) => fn()));
+    if (i + chunkSize < tasks.length) {
+      await new Promise((r) => setTimeout(r, pauseMs));
+    }
   }
 }
 
@@ -1693,106 +1713,34 @@ export const TelemetryDashboard: React.FC = () => {
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const [cAuthRequired, setCAuthRequired] = useState<boolean>(false);
+  const [cAuthUserInput, setCAuthUserInput] = useState<string>('');
+  const [cAuthPassInput, setCAuthPassInput] = useState<string>('');
   const [isActionRunning, setIsActionRunning] = useState<boolean>(false);
   const [lastUpdated, setLastUpdated] = useState<string>('--:--:--');
 
-  const fetchAllTelemetry = useCallback(async () => {
+  const fetchAllTelemetry = useCallback(async (includeExtendedModules = true) => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes, urRes, xdsRes, prRes, dpuRes, zkRes, rdmaRes, cpoRes, bbrRes, fmRes, afxRes, fedRes, repRes, encRes, neuRes, kvRes, gpuRes, mldRes, snapRes, cxlRes, orbRes, mpcRes, crRes, oqRes, psRes, paRes, tlRes, cgRes, hvRes, bftRes, csRes, zkoRes, smRes, tgRes, qrRes, pschRes, vaiRes, ocRes, mceRes, bqRes, afRes, shlRes, zkiRes, cryoRes, lagRes, cheriRes, swarmRes, neutRes, rtlRes, oortRes, adiaRes, mhvRes, psrRes, vtdmRes, ccRes, abRes, hmRes, lpRes, fqRes, ksRes, hkRes, ymRes, casRes, topRes, snRes, bkRes, omRes, mrRes, saRes, mlRes, tqRes, syRes, cuRes, sgRes, ldRes, bgRes, opRes, hpRes, duRes, dsRes, kbRes, sdRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
         queryCEngine<ProxyPoolSnapshot>('/proxy-pool-status?json=1'),
         queryCEngine<MtlsSnapshot>('/mtls-status?json=1'),
         queryCEngine<CloudMeshSnapshot>('/cloud-mesh-status'),
-        queryCEngine<IoUringSnapshot>('/uring-status?json=1'),
-        queryCEngine<XdsSnapshot>('/xds-status?json=1'),
-        queryCEngine<ProfilerSnapshot>('/profiler-status?json=1'),
-        queryCEngine<DpuSnapshot>('/dpu-status?json=1'),
-        queryCEngine<ZkSnapshot>('/zk-status?json=1'),
-        queryCEngine<RdmaSnapshot>('/rdma-status?json=1'),
-        queryCEngine<CpoSnapshot>('/cpo-status?json=1'),
-        queryCEngine<BbrSnapshot>('/bbr-status?json=1'),
-        queryCEngine<FormalSnapshot>('/formal-status?json=1'),
-        queryCEngine<AfxdpSnapshot>('/afxdp-status?json=1'),
-        queryCEngine<FederationSnapshot>('/federation-status?json=1'),
-        queryCEngine<ReplaySnapshot>('/replay-status?json=1'),
-        queryCEngine<EnclaveSnapshot>('/enclave-status?json=1'),
-        queryCEngine<NeuroSnapshot>('/neuro-status?json=1'),
-        queryCEngine<KeyvaultSnapshot>('/keyvault-status?json=1'),
-        queryCEngine<GpuTeeSnapshot>('/gpu-tee-status?json=1'),
-        queryCEngine<MldsaSnapshot>('/mldsa-status?json=1'),
-        queryCEngine<RdmaSnapSnapshot>('/rdma-snap-status?json=1'),
-        queryCEngine<CxlFabricSnapshot>('/cxl-status?json=1'),
-        queryCEngine<OrbitalMeshSnapshot>('/orbital-status?json=1'),
-        queryCEngine<MpcTelemetrySnapshot>('/mpc-status?json=1'),
-        queryCEngine<CxlRdmaSnapshot>('/cxl-rdma-status?json=1'),
-        queryCEngine<OrbitalQkdSnapshot>('/orbital-qkd-status?json=1'),
-        queryCEngine<PolicySynthSnapshot>('/policy-synth-status?json=1'),
-        queryCEngine<PhotonicAllReduceSnapshot>('/photonic-allreduce-status?json=1'),
-        queryCEngine<TeeLedgerSnapshot>('/tee-ledger-status?json=1'),
-        queryCEngine<ChaosGovernorSnapshot>('/chaos-governor-status?json=1'),
-        queryCEngine<PhotonicHvSnapshot>('/photonic-hv-status?json=1'),
-        queryCEngine<ThresholdBftSnapshot>('/threshold-bft-status?json=1'),
-        queryCEngine<CarbonSlaSnapshot>('/carbon-sla-status?json=1'),
-        queryCEngine<ZkOpticalSnapshot>('/zk-optical-status?json=1'),
-        queryCEngine<SovereignMigrateSnapshot>('/sovereign-migrate-status?json=1'),
-        queryCEngine<ThermalGuardSnapshot>('/thermal-guard-status?json=1'),
-        queryCEngine<QRepeaterSnapshot>('/qrepeater-status?json=1'),
-        queryCEngine<PhotonicSchedSnapshot>('/photonic-sched-status?json=1'),
-        queryCEngine<VerifiableAiSnapshot>('/verifiable-ai-status?json=1'),
-        queryCEngine<OrbitalClusterSnapshot>('/orbital-cluster-status?json=1'),
-        queryCEngine<MicrocodeEvolveSnapshot>('/microcode-evolve-status?json=1'),
-        queryCEngine<BioQuorumSnapshot>('/bio-quorum-status?json=1'),
-        queryCEngine<AgiFabricSnapshot>('/agi-fabric-status?json=1'),
-        queryCEngine<SiliconHealSnapshot>('/silicon-heal-status?json=1'),
-        queryCEngine<ZkInvarianceSnapshot>('/zk-invariance-status?json=1'),
-        queryCEngine<CryoSwitchSnapshot>('/cryo-switch-status?json=1'),
-        queryCEngine<LagrangeRelaySnapshot>('/lagrange-relay-status?json=1'),
-        queryCEngine<CheriMteSnapshot>('/cheri-mte-status?json=1'),
-        queryCEngine<SwarmBeamSnapshot>('/swarm-beam-status?json=1'),
-        queryCEngine<NeutrinoLedgerSnapshot>('/neutrino-ledger-status?json=1'),
-        queryCEngine<RtlEquivSnapshot>('/rtl-equiv-status?json=1'),
-        queryCEngine<OortLensSnapshot>('/oort-lens-status?json=1'),
-        queryCEngine<AdiabaticGateSnapshot>('/adiabatic-gate-status?json=1'),
-        queryCEngine<MicroHvSynthSnapshot>('/micro-hv-status?json=1'),
-        queryCEngine<PulsarClockSnapshot>('/pulsar-clock-status?json=1'),
-        queryCEngine<VacuumTdmSnapshot>('/vacuum-tdm-status?json=1'),
-        queryCEngine<CausalConeSnapshot>('/causal-cone-status?json=1'),
-        queryCEngine<AnyonBraidSnapshot>('/anyon-braid-status?json=1'),
-        queryCEngine<HolographicMirrorSnapshot>('/holographic-mirror-status?json=1'),
-        queryCEngine<LeanProverSnapshot>('/lean-prover-status?json=1'),
-        queryCEngine<FloquetQecSnapshot>('/floquet-qec-status?json=1'),
-        queryCEngine<KramersShaperSnapshot>('/kramers-shaper-status?json=1'),
-        queryCEngine<HottKernelSnapshot>('/hott-kernel-status?json=1'),
-        queryCEngine<YangMillsSnapshot>('/yang-mills-status?json=1'),
-        queryCEngine<CasimirSwitchSnapshot>('/casimir-switch-status?json=1'),
-        queryCEngine<ToposLedgerSnapshot>('/topos-ledger-status?json=1'),
-        queryCEngine<StringNetSnapshot>('/string-net-status?json=1'),
-        queryCEngine<BekensteinBufSnapshot>('/bekenstein-buf-status?json=1'),
-        queryCEngine<OmegaProverSnapshot>('/omega-prover-status?json=1'),
-        queryCEngine<MeraRouterSnapshot>('/mera-router-status?json=1'),
-        queryCEngine<SchwingerAmpSnapshot>('/schwinger-amp-status?json=1'),
-        queryCEngine<MartinLofKernelSnapshot>('/martinlof-kernel-status?json=1'),
-        queryCEngine<TqftCobordismSnapshot>('/tqft-cobordism-status?json=1'),
-        queryCEngine<SymplecticNoetherSnapshot>('/symplectic-noether-status?json=1'),
-        queryCEngine<CubicalModalSnapshot>('/cubical-modal-status?json=1'),
-        queryCEngine<SegalSpaceSnapshot>('/segal-space-status?json=1'),
-        queryCEngine<LandauerBufSnapshot>('/landauer-buf-status?json=1'),
-        queryCEngine<BisimGuardSnapshot>('/bisim-guard-status?json=1'),
-        queryCEngine<OperadRouterSnapshot>('/operad-router-status?json=1'),
-        queryCEngine<HawkingPageSnapshot>('/hawking-page-status?json=1'),
-        queryCEngine<DirectedUnivSnapshot>('/directed-univ-status?json=1'),
-        queryCEngine<DerivedStackSnapshot>('/derived-stack-status?json=1'),
-        queryCEngine<KeldyshBufSnapshot>('/keldysh-buf-status?json=1'),
-        queryCEngine<SyntheticDiffSnapshot>('/synthetic-diff-status?json=1'),
       ]);
 
       if (mRes.unauthorized) {
         setActionBanner('Studio control plane is locked. Click Unlock Studio in the header to view live engine telemetry.');
         return;
       }
+      if (mRes.cAuthRequired) {
+        setCAuthRequired(true);
+        return;
+      }
+      setCAuthRequired(false);
+
       if (mRes.data) {
         setMetrics(mRes.data);
         const ts = new Date().toTimeString().slice(0, 8);
@@ -1815,87 +1763,92 @@ export const TelemetryDashboard: React.FC = () => {
       if (ppRes.data) setProxyPool(ppRes.data);
       if (mtRes.data) setMtls(mtRes.data);
       if (cmRes.data) setCloudMesh(cmRes.data);
-      if (urRes.data) setIoUring(urRes.data);
-      if (xdsRes.data) setXds(xdsRes.data);
-      if (prRes.data) setProfiler(prRes.data);
-      if (dpuRes.data) setDpu(dpuRes.data);
-      if (zkRes.data) setZk(zkRes.data);
-      if (rdmaRes.data) setRdma(rdmaRes.data);
-      if (cpoRes.data) setCpo(cpoRes.data);
-      if (bbrRes.data) setBbr(bbrRes.data);
-      if (fmRes.data) setFormal(fmRes.data);
-      if (afxRes.data) setAfxdp(afxRes.data);
-      if (fedRes.data) setFederation(fedRes.data);
-      if (repRes.data) setReplay(repRes.data);
-      if (encRes.data) setEnclave(encRes.data);
-      if (neuRes.data) setNeuro(neuRes.data);
-      if (kvRes.data) setKeyvault(kvRes.data);
-      if (gpuRes.data) setGpuTee(gpuRes.data);
-      if (mldRes.data) setMldsa(mldRes.data);
-      if (snapRes.data) setRdmaSnap(snapRes.data);
-      if (cxlRes.data) setCxlFabric(cxlRes.data);
-      if (orbRes.data) setOrbitalMesh(orbRes.data);
-      if (mpcRes.data) setMpcTelemetry(mpcRes.data);
-      if (crRes.data) setCxlRdma(crRes.data);
-      if (oqRes.data) setOrbitalQkd(oqRes.data);
-      if (psRes.data) setPolicySynth(psRes.data);
-      if (paRes.data) setPhotonicAllReduce(paRes.data);
-      if (tlRes.data) setTeeLedger(tlRes.data);
-      if (cgRes.data) setChaosGovernor(cgRes.data);
-      if (hvRes.data) setPhotonicHv(hvRes.data);
-      if (bftRes.data) setThresholdBft(bftRes.data);
-      if (csRes.data) setCarbonSla(csRes.data);
-      if (zkoRes.data) setZkOptical(zkoRes.data);
-      if (smRes.data) setSovereignMigrate(smRes.data);
-      if (tgRes.data) setThermalGuard(tgRes.data);
-      if (qrRes.data) setQRepeater(qrRes.data);
-      if (pschRes.data) setPhotonicSched(pschRes.data);
-      if (vaiRes.data) setVerifiableAi(vaiRes.data);
-      if (ocRes.data) setOrbitalCluster(ocRes.data);
-      if (mceRes.data) setMicrocodeEvolve(mceRes.data);
-      if (bqRes.data) setBioQuorum(bqRes.data);
-      if (afRes.data) setAgiFabric(afRes.data);
-      if (shlRes.data) setSiliconHeal(shlRes.data);
-      if (zkiRes.data) setZkInvariance(zkiRes.data);
-      if (cryoRes.data) setCryoSwitch(cryoRes.data);
-      if (lagRes.data) setLagrangeRelay(lagRes.data);
-      if (cheriRes.data) setCheriMte(cheriRes.data);
-      if (swarmRes.data) setSwarmBeam(swarmRes.data);
-      if (neutRes.data) setNeutrinoLedger(neutRes.data);
-      if (rtlRes.data) setRtlEquiv(rtlRes.data);
-      if (oortRes.data) setOortLens(oortRes.data);
-      if (adiaRes.data) setAdiabaticGate(adiaRes.data);
-      if (mhvRes.data) setMicroHv(mhvRes.data);
-      if (psrRes.data) setPulsarClock(psrRes.data);
-      if (vtdmRes.data) setVacuumTdm(vtdmRes.data);
-      if (ccRes.data) setCausalCone(ccRes.data);
-      if (abRes.data) setAnyonBraid(abRes.data);
-      if (hmRes.data) setHoloMirror(hmRes.data);
-      if (lpRes.data) setLeanProver(lpRes.data);
-      if (fqRes.data) setFloquetQec(fqRes.data);
-      if (ksRes.data) setKramersShaper(ksRes.data);
-      if (hkRes.data) setHottKernel(hkRes.data);
-      if (ymRes.data) setYangMills(ymRes.data);
-      if (casRes.data) setCasimirSwitch(casRes.data);
-      if (topRes.data) setToposLedger(topRes.data);
-      if (snRes.data) setStringNet(snRes.data);
-      if (bkRes.data) setBekensteinBuf(bkRes.data);
-      if (omRes.data) setOmegaProver(omRes.data);
-      if (mrRes.data) setMeraRouter(mrRes.data);
-      if (saRes.data) setSchwingerAmp(saRes.data);
-      if (mlRes.data) setMartinLofKernel(mlRes.data);
-      if (tqRes.data) setTqftCobordism(tqRes.data);
-      if (syRes.data) setSymplecticNoether(syRes.data);
-      if (cuRes.data) setCubicalModal(cuRes.data);
-      if (sgRes.data) setSegalSpace(sgRes.data);
-      if (ldRes.data) setLandauerBuf(ldRes.data);
-      if (bgRes.data) setBisimGuard(bgRes.data);
-      if (opRes.data) setOperadRouter(opRes.data);
-      if (hpRes.data) setHawkingPage(hpRes.data);
-      if (duRes.data) setDirectedUniv(duRes.data);
-      if (dsRes.data) setDerivedStack(dsRes.data);
-      if (kbRes.data) setKeldyshBuf(kbRes.data);
-      if (sdRes.data) setSyntheticDiff(sdRes.data);
+
+      if (!includeExtendedModules) return;
+
+      await runPacedQueries([
+        async () => { const r = await queryCEngine<IoUringSnapshot>('/uring-status?json=1'); if (r.data) setIoUring(r.data); },
+        async () => { const r = await queryCEngine<XdsSnapshot>('/xds-status?json=1'); if (r.data) setXds(r.data); },
+        async () => { const r = await queryCEngine<ProfilerSnapshot>('/profiler-status?json=1'); if (r.data) setProfiler(r.data); },
+        async () => { const r = await queryCEngine<DpuSnapshot>('/dpu-status?json=1'); if (r.data) setDpu(r.data); },
+        async () => { const r = await queryCEngine<ZkSnapshot>('/zk-status?json=1'); if (r.data) setZk(r.data); },
+        async () => { const r = await queryCEngine<RdmaSnapshot>('/rdma-status?json=1'); if (r.data) setRdma(r.data); },
+        async () => { const r = await queryCEngine<CpoSnapshot>('/cpo-status?json=1'); if (r.data) setCpo(r.data); },
+        async () => { const r = await queryCEngine<BbrSnapshot>('/bbr-status?json=1'); if (r.data) setBbr(r.data); },
+        async () => { const r = await queryCEngine<FormalSnapshot>('/formal-status?json=1'); if (r.data) setFormal(r.data); },
+        async () => { const r = await queryCEngine<AfxdpSnapshot>('/afxdp-status?json=1'); if (r.data) setAfxdp(r.data); },
+        async () => { const r = await queryCEngine<FederationSnapshot>('/federation-status?json=1'); if (r.data) setFederation(r.data); },
+        async () => { const r = await queryCEngine<ReplaySnapshot>('/replay-status?json=1'); if (r.data) setReplay(r.data); },
+        async () => { const r = await queryCEngine<EnclaveSnapshot>('/enclave-status?json=1'); if (r.data) setEnclave(r.data); },
+        async () => { const r = await queryCEngine<NeuroSnapshot>('/neuro-status?json=1'); if (r.data) setNeuro(r.data); },
+        async () => { const r = await queryCEngine<KeyvaultSnapshot>('/keyvault-status?json=1'); if (r.data) setKeyvault(r.data); },
+        async () => { const r = await queryCEngine<GpuTeeSnapshot>('/gpu-tee-status?json=1'); if (r.data) setGpuTee(r.data); },
+        async () => { const r = await queryCEngine<MldsaSnapshot>('/mldsa-status?json=1'); if (r.data) setMldsa(r.data); },
+        async () => { const r = await queryCEngine<RdmaSnapSnapshot>('/rdma-snap-status?json=1'); if (r.data) setRdmaSnap(r.data); },
+        async () => { const r = await queryCEngine<CxlFabricSnapshot>('/cxl-status?json=1'); if (r.data) setCxlFabric(r.data); },
+        async () => { const r = await queryCEngine<OrbitalMeshSnapshot>('/orbital-status?json=1'); if (r.data) setOrbitalMesh(r.data); },
+        async () => { const r = await queryCEngine<MpcTelemetrySnapshot>('/mpc-status?json=1'); if (r.data) setMpcTelemetry(r.data); },
+        async () => { const r = await queryCEngine<CxlRdmaSnapshot>('/cxl-rdma-status?json=1'); if (r.data) setCxlRdma(r.data); },
+        async () => { const r = await queryCEngine<OrbitalQkdSnapshot>('/orbital-qkd-status?json=1'); if (r.data) setOrbitalQkd(r.data); },
+        async () => { const r = await queryCEngine<PolicySynthSnapshot>('/policy-synth-status?json=1'); if (r.data) setPolicySynth(r.data); },
+        async () => { const r = await queryCEngine<PhotonicAllReduceSnapshot>('/photonic-allreduce-status?json=1'); if (r.data) setPhotonicAllReduce(r.data); },
+        async () => { const r = await queryCEngine<TeeLedgerSnapshot>('/tee-ledger-status?json=1'); if (r.data) setTeeLedger(r.data); },
+        async () => { const r = await queryCEngine<ChaosGovernorSnapshot>('/chaos-governor-status?json=1'); if (r.data) setChaosGovernor(r.data); },
+        async () => { const r = await queryCEngine<PhotonicHvSnapshot>('/photonic-hv-status?json=1'); if (r.data) setPhotonicHv(r.data); },
+        async () => { const r = await queryCEngine<ThresholdBftSnapshot>('/threshold-bft-status?json=1'); if (r.data) setThresholdBft(r.data); },
+        async () => { const r = await queryCEngine<CarbonSlaSnapshot>('/carbon-sla-status?json=1'); if (r.data) setCarbonSla(r.data); },
+        async () => { const r = await queryCEngine<ZkOpticalSnapshot>('/zk-optical-status?json=1'); if (r.data) setZkOptical(r.data); },
+        async () => { const r = await queryCEngine<SovereignMigrateSnapshot>('/sovereign-migrate-status?json=1'); if (r.data) setSovereignMigrate(r.data); },
+        async () => { const r = await queryCEngine<ThermalGuardSnapshot>('/thermal-guard-status?json=1'); if (r.data) setThermalGuard(r.data); },
+        async () => { const r = await queryCEngine<QRepeaterSnapshot>('/qrepeater-status?json=1'); if (r.data) setQRepeater(r.data); },
+        async () => { const r = await queryCEngine<PhotonicSchedSnapshot>('/photonic-sched-status?json=1'); if (r.data) setPhotonicSched(r.data); },
+        async () => { const r = await queryCEngine<VerifiableAiSnapshot>('/verifiable-ai-status?json=1'); if (r.data) setVerifiableAi(r.data); },
+        async () => { const r = await queryCEngine<OrbitalClusterSnapshot>('/orbital-cluster-status?json=1'); if (r.data) setOrbitalCluster(r.data); },
+        async () => { const r = await queryCEngine<MicrocodeEvolveSnapshot>('/microcode-evolve-status?json=1'); if (r.data) setMicrocodeEvolve(r.data); },
+        async () => { const r = await queryCEngine<BioQuorumSnapshot>('/bio-quorum-status?json=1'); if (r.data) setBioQuorum(r.data); },
+        async () => { const r = await queryCEngine<AgiFabricSnapshot>('/agi-fabric-status?json=1'); if (r.data) setAgiFabric(r.data); },
+        async () => { const r = await queryCEngine<SiliconHealSnapshot>('/silicon-heal-status?json=1'); if (r.data) setSiliconHeal(r.data); },
+        async () => { const r = await queryCEngine<ZkInvarianceSnapshot>('/zk-invariance-status?json=1'); if (r.data) setZkInvariance(r.data); },
+        async () => { const r = await queryCEngine<CryoSwitchSnapshot>('/cryo-switch-status?json=1'); if (r.data) setCryoSwitch(r.data); },
+        async () => { const r = await queryCEngine<LagrangeRelaySnapshot>('/lagrange-relay-status?json=1'); if (r.data) setLagrangeRelay(r.data); },
+        async () => { const r = await queryCEngine<CheriMteSnapshot>('/cheri-mte-status?json=1'); if (r.data) setCheriMte(r.data); },
+        async () => { const r = await queryCEngine<SwarmBeamSnapshot>('/swarm-beam-status?json=1'); if (r.data) setSwarmBeam(r.data); },
+        async () => { const r = await queryCEngine<NeutrinoLedgerSnapshot>('/neutrino-ledger-status?json=1'); if (r.data) setNeutrinoLedger(r.data); },
+        async () => { const r = await queryCEngine<RtlEquivSnapshot>('/rtl-equiv-status?json=1'); if (r.data) setRtlEquiv(r.data); },
+        async () => { const r = await queryCEngine<OortLensSnapshot>('/oort-lens-status?json=1'); if (r.data) setOortLens(r.data); },
+        async () => { const r = await queryCEngine<AdiabaticGateSnapshot>('/adiabatic-gate-status?json=1'); if (r.data) setAdiabaticGate(r.data); },
+        async () => { const r = await queryCEngine<MicroHvSynthSnapshot>('/micro-hv-status?json=1'); if (r.data) setMicroHv(r.data); },
+        async () => { const r = await queryCEngine<PulsarClockSnapshot>('/pulsar-clock-status?json=1'); if (r.data) setPulsarClock(r.data); },
+        async () => { const r = await queryCEngine<VacuumTdmSnapshot>('/vacuum-tdm-status?json=1'); if (r.data) setVacuumTdm(r.data); },
+        async () => { const r = await queryCEngine<CausalConeSnapshot>('/causal-cone-status?json=1'); if (r.data) setCausalCone(r.data); },
+        async () => { const r = await queryCEngine<AnyonBraidSnapshot>('/anyon-braid-status?json=1'); if (r.data) setAnyonBraid(r.data); },
+        async () => { const r = await queryCEngine<HolographicMirrorSnapshot>('/holographic-mirror-status?json=1'); if (r.data) setHoloMirror(r.data); },
+        async () => { const r = await queryCEngine<LeanProverSnapshot>('/lean-prover-status?json=1'); if (r.data) setLeanProver(r.data); },
+        async () => { const r = await queryCEngine<FloquetQecSnapshot>('/floquet-qec-status?json=1'); if (r.data) setFloquetQec(r.data); },
+        async () => { const r = await queryCEngine<KramersShaperSnapshot>('/kramers-shaper-status?json=1'); if (r.data) setKramersShaper(r.data); },
+        async () => { const r = await queryCEngine<HottKernelSnapshot>('/hott-kernel-status?json=1'); if (r.data) setHottKernel(r.data); },
+        async () => { const r = await queryCEngine<YangMillsSnapshot>('/yang-mills-status?json=1'); if (r.data) setYangMills(r.data); },
+        async () => { const r = await queryCEngine<CasimirSwitchSnapshot>('/casimir-switch-status?json=1'); if (r.data) setCasimirSwitch(r.data); },
+        async () => { const r = await queryCEngine<ToposLedgerSnapshot>('/topos-ledger-status?json=1'); if (r.data) setToposLedger(r.data); },
+        async () => { const r = await queryCEngine<StringNetSnapshot>('/string-net-status?json=1'); if (r.data) setStringNet(r.data); },
+        async () => { const r = await queryCEngine<BekensteinBufSnapshot>('/bekenstein-buf-status?json=1'); if (r.data) setBekensteinBuf(r.data); },
+        async () => { const r = await queryCEngine<OmegaProverSnapshot>('/omega-prover-status?json=1'); if (r.data) setOmegaProver(r.data); },
+        async () => { const r = await queryCEngine<MeraRouterSnapshot>('/mera-router-status?json=1'); if (r.data) setMeraRouter(r.data); },
+        async () => { const r = await queryCEngine<SchwingerAmpSnapshot>('/schwinger-amp-status?json=1'); if (r.data) setSchwingerAmp(r.data); },
+        async () => { const r = await queryCEngine<MartinLofKernelSnapshot>('/martinlof-kernel-status?json=1'); if (r.data) setMartinLofKernel(r.data); },
+        async () => { const r = await queryCEngine<TqftCobordismSnapshot>('/tqft-cobordism-status?json=1'); if (r.data) setTqftCobordism(r.data); },
+        async () => { const r = await queryCEngine<SymplecticNoetherSnapshot>('/symplectic-noether-status?json=1'); if (r.data) setSymplecticNoether(r.data); },
+        async () => { const r = await queryCEngine<CubicalModalSnapshot>('/cubical-modal-status?json=1'); if (r.data) setCubicalModal(r.data); },
+        async () => { const r = await queryCEngine<SegalSpaceSnapshot>('/segal-space-status?json=1'); if (r.data) setSegalSpace(r.data); },
+        async () => { const r = await queryCEngine<LandauerBufSnapshot>('/landauer-buf-status?json=1'); if (r.data) setLandauerBuf(r.data); },
+        async () => { const r = await queryCEngine<BisimGuardSnapshot>('/bisim-guard-status?json=1'); if (r.data) setBisimGuard(r.data); },
+        async () => { const r = await queryCEngine<OperadRouterSnapshot>('/operad-router-status?json=1'); if (r.data) setOperadRouter(r.data); },
+        async () => { const r = await queryCEngine<HawkingPageSnapshot>('/hawking-page-status?json=1'); if (r.data) setHawkingPage(r.data); },
+        async () => { const r = await queryCEngine<DirectedUnivSnapshot>('/directed-univ-status?json=1'); if (r.data) setDirectedUniv(r.data); },
+        async () => { const r = await queryCEngine<DerivedStackSnapshot>('/derived-stack-status?json=1'); if (r.data) setDerivedStack(r.data); },
+        async () => { const r = await queryCEngine<KeldyshBufSnapshot>('/keldysh-buf-status?json=1'); if (r.data) setKeldyshBuf(r.data); },
+        async () => { const r = await queryCEngine<SyntheticDiffSnapshot>('/synthetic-diff-status?json=1'); if (r.data) setSyntheticDiff(r.data); },
+      ], 10, 320);
     } catch {
       // Transient C engine restart or polling hiccup
     } finally {
@@ -1904,11 +1857,19 @@ export const TelemetryDashboard: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    fetchAllTelemetry();
+    fetchAllTelemetry(true);
     if (!autoRefresh) return;
-    const timer = setInterval(fetchAllTelemetry, 2000);
+    const timer = setInterval(() => fetchAllTelemetry(false), 2000);
     return () => clearInterval(timer);
   }, [autoRefresh, fetchAllTelemetry]);
+
+  const handleApplyEngineBasicAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cAuthUserInput.trim() || !cAuthPassInput) return;
+    inMemoryEngineBasicAuth = `Basic ${btoa(`${cAuthUserInput.trim()}:${cAuthPassInput}`)}`;
+    setCAuthPassInput('');
+    await fetchAllTelemetry(true);
+  };
 
   const handleHotReload = async () => {
     setIsActionRunning(true);
@@ -2547,12 +2508,12 @@ export const TelemetryDashboard: React.FC = () => {
           </button>
 
           <button
-            onClick={fetchAllTelemetry}
+            onClick={() => fetchAllTelemetry(true)}
             disabled={isRefreshing}
             className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-md transition-colors disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${isRefreshing ? 'animate-spin' : ''}`} />
-            <span>Refresh</span>
+            <span>Refresh All</span>
           </button>
 
           <button
@@ -2817,6 +2778,45 @@ export const TelemetryDashboard: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {cAuthRequired && (
+        <form
+          onSubmit={handleApplyEngineBasicAuth}
+          className="bg-amber-950/40 border border-amber-700/60 rounded-xl px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs text-amber-200"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-semibold">Port 8899 Telemetry Requires Engine Basic Auth (`401`)</div>
+              <div className="text-amber-300/80">
+                Protected metrics and module status endpoints fail closed unless <code className="font-mono">SHE_AUTH_USER</code> &amp; <code className="font-mono">SHE_AUTH_PASS</code> are set in the server environment or supplied for this browser session.
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <input
+              type="text"
+              placeholder="SHE_AUTH_USER"
+              value={cAuthUserInput}
+              onChange={(e) => setCAuthUserInput(e.target.value)}
+              className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-200 font-mono text-xs w-36 focus:outline-none focus:border-amber-500"
+            />
+            <input
+              type="password"
+              placeholder="SHE_AUTH_PASS"
+              value={cAuthPassInput}
+              onChange={(e) => setCAuthPassInput(e.target.value)}
+              className="px-2.5 py-1.5 rounded bg-slate-950 border border-slate-700 text-slate-200 font-mono text-xs w-36 focus:outline-none focus:border-amber-500"
+            />
+            <button
+              type="submit"
+              className="px-3 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold transition-colors"
+            >
+              Authenticate Telemetry
+            </button>
+          </div>
+        </form>
+      )}
 
       {actionBanner && (
         <div className="bg-emerald-950/50 border border-emerald-700/70 rounded-xl px-4 py-3 flex items-center gap-2.5 text-xs font-mono text-emerald-300">

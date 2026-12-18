@@ -5,6 +5,7 @@
 #include <string.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
+#include <openssl/ssl.h>
 
 she_chunkqueue_t *she_chunkqueue_init(void) {
     she_chunkqueue_t *cq = (she_chunkqueue_t *)malloc(sizeof(she_chunkqueue_t));
@@ -175,5 +176,85 @@ ssize_t she_chunkqueue_write_chunk_to_socket(she_chunkqueue_t *cq, int socket_fd
         }
     }
     
+    return total_written;
+}
+
+ssize_t she_chunkqueue_write_chunk_ssl(she_chunkqueue_t *cq, SSL *ssl, int *want_read) {
+    if (want_read) *want_read = 0;
+    if (!cq || !ssl || !cq->first) return 0;
+
+    ssize_t total_written = 0;
+    char io_buf[16384];
+
+    while (cq->first) {
+        she_chunk_t *c = cq->first;
+
+        if (c->type == SHE_CHUNK_TYPE_MEM) {
+            size_t chunk_len = she_buffer_len(c->mem);
+            size_t remaining = chunk_len - (size_t)c->offset;
+            size_t to_send = remaining > 65536 ? 65536 : remaining;
+            const char *src = she_buffer_cstr(c->mem) + c->offset;
+
+            int written = SSL_write(ssl, src, (int)to_send);
+            if (written <= 0) {
+                int err = SSL_get_error(ssl, written);
+                if (err == SSL_ERROR_WANT_READ) {
+                    if (want_read) *want_read = 1;
+                    return (total_written > 0) ? total_written : -1;
+                }
+                if (err == SSL_ERROR_WANT_WRITE) {
+                    return (total_written > 0) ? total_written : -1;
+                }
+                return -2;
+            }
+
+            c->offset += written;
+            cq->bytes_out += written;
+            total_written += written;
+
+            if (c->offset >= (off_t)chunk_len) {
+                cq->first = c->next;
+                if (!cq->first) cq->last = NULL;
+                she_chunk_free_item(c);
+            } else {
+                return total_written;
+            }
+        } else if (c->type == SHE_CHUNK_TYPE_FILE) {
+            off_t remaining = c->file.length - c->offset;
+            size_t to_read = remaining > (off_t)sizeof(io_buf) ? sizeof(io_buf) : (size_t)remaining;
+            off_t file_cur_offset = c->file.start_offset + c->offset;
+
+            ssize_t rd = pread(c->file.fd, io_buf, to_read, file_cur_offset);
+            if (rd <= 0) {
+                return (rd == 0) ? total_written : -2;
+            }
+
+            int written = SSL_write(ssl, io_buf, (int)rd);
+            if (written <= 0) {
+                int err = SSL_get_error(ssl, written);
+                if (err == SSL_ERROR_WANT_READ) {
+                    if (want_read) *want_read = 1;
+                    return (total_written > 0) ? total_written : -1;
+                }
+                if (err == SSL_ERROR_WANT_WRITE) {
+                    return (total_written > 0) ? total_written : -1;
+                }
+                return -2;
+            }
+
+            c->offset += written;
+            cq->bytes_out += written;
+            total_written += written;
+
+            if (c->offset >= c->file.length) {
+                cq->first = c->next;
+                if (!cq->first) cq->last = NULL;
+                she_chunk_free_item(c);
+            } else {
+                return total_written;
+            }
+        }
+    }
+
     return total_written;
 }

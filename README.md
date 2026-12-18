@@ -10,7 +10,7 @@ SHE (Secure HTTP Engine) is a C11 non-blocking HTTP/1.1 engine built around Linu
 - **HTTP & Security (`http/`, `security/`)**: Strict HTTP/1.1 request parser (`she_http_parser`), MIME mapping (`she_mime`), token-bucket IP rate limiter with bounded LRU/stale eviction, Host header validation, segment-accurate path traversal protection, Transfer-Encoding smuggling rejection, and defensive response headers (`she_security`).
 - **Core Engine Plugins**:
   - `mod_auth`: Constant-time HTTP Basic Auth (`CRYPTO_memcmp`), fail-closed when credentials (`SHE_AUTH_USER` / `SHE_AUTH_PASS`) are unset. Protects `/secure/`, `/admin/`, `/private/`, VHost docroots via `realpath()` canonicalization (plus outside-docroot rejection and explicit `:auth` / `:protected` / `:public` tags in `vhost.map`), all `/*-status`, `/metrics`, `/metrics-json`, `/server-status`, and module action endpoints—backed by a default-deny dispatch guard in `she_plugin.c` keeping only `/cloud-mesh/healthz`, `/cloud-mesh/readyz`, and `/.well-known/acme-challenge/` public.
-  - **Transport & Read Timeouts**: Port `8899` serves plaintext HTTP/1.1 (`ssl.enable = 0`, `ssl.tls-termination = "reverse-proxy"`; `/ssl-status` reports `"listener_tls": false`). When enabling HTTP Basic Auth outside loopback, deploy `she` behind an HTTPS-terminating reverse proxy. Slowloris and trickle header attacks are bounded by `server.read-timeout` (`-r`, default `10s`), returning `408 Request Timeout`.
+  - **Transport & Read Timeouts**: By default port `8899` serves plaintext HTTP/1.1 (`ssl.enable = 0`, `/ssl-status` reports `"listener_tls": false`). Enable native OpenSSL TLS 1.2/1.3 termination either by configuring `ssl.enable = 1`, `ssl.tls-port`, `ssl.cert`, and `ssl.key` (or CLI `-S <tls_port>`)—running dual HTTP + HTTPS `epoll` listeners with non-blocking `SSL_accept`/`SSL_read`/`SSL_write` and ALPN `http/1.1`—or by deploying behind the included Caddy HTTPS reverse proxy (`c_server/deploy/Caddyfile`). Slowloris and trickle header attacks are bounded by `server.read-timeout` (`-r`, default `10s`), returning `408 Request Timeout`.
   - `mod_vhost`, `mod_rewrite`, `mod_deflate`, `mod_indexfile`, `mod_dirlisting`, `mod_accesslog`, `mod_status`, `mod_metrics`, `mod_fastcgi`, `mod_proxy`, `mod_websocket`, `mod_ssl`, `mod_http2`.
 
 ### 2. Simulated / Conceptual Modules
@@ -19,6 +19,7 @@ Additional `mod_*` telemetry/experimental modules in `c_server/src/modules/` imp
 ### 3. Studio Control Plane (`server.ts`, `src/`)
 - Express control plane managing C11 compilation (`make`), child-process lifecycle (with clean `SIGTERM`/`SIGINT`/`exit` teardown), HTTP probe proxy, micro-benchmarks, and auto-scanned source (`scanCSourceFiles()`) and registered plugin (`scanRegisteredPlugins()`) manifests.
 - Protected by Studio admin passcode authentication (`STUDIO_ADMIN_PASSCODE`, or localhost-only loopback setup with a 12-character minimum passcode and per-IP brute-force rate limiting). Unauthenticated `GET /api/c-server/status` exposes only non-sensitive runtime status fields and omits `pid`, `docRoot`, and process logs.
+- Telemetry Dashboard authenticates protected `8899` metrics/status queries via server-side `SHE_AUTH_*` injection (`useServerAuth: true`) or session-only JS-memory credentials, using paced batching to avoid triggering the C11 token-bucket rate limiter.
 
 ## Quick Start
 
@@ -28,7 +29,10 @@ cd c_server
 make clean && make -j4
 make test
 make asan
+make e2e
 SHE_AUTH_USER="admin" SHE_AUTH_PASS="change-me" ./she -c she.conf -p 8899 -d ./www
+# Optional dual HTTP + native OpenSSL HTTPS listener:
+# SHE_AUTH_USER="admin" SHE_AUTH_PASS="change-me" ./she -c she.conf -p 8899 -S 8443
 ```
 
 ### Run Web Workbench
@@ -41,4 +45,6 @@ npm run dev
 ```bash
 cd c_server
 docker compose up --build
+# Optional Caddy automatic HTTPS reverse proxy profile:
+# docker compose --profile https up --build
 ```

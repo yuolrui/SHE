@@ -49,6 +49,12 @@ typedef struct {
     
     /* Phase 4: Multi-Worker Process Model */
     int workers;                /* default: 1 */
+
+    /* Native OpenSSL TLS / HTTPS settings (mod_ssl) */
+    int ssl_enabled;
+    int ssl_tls_port;           /* 0 = TLS on server.port, >0 = dedicated HTTPS listener port */
+    char ssl_cert_file[256];
+    char ssl_key_file[256];
 } she_server_config_t;
 
 typedef struct {
@@ -85,6 +91,8 @@ typedef struct {
 
 struct she_server {
     int srv_socket;
+    int tls_socket;
+    int tls_active;
     she_fdevent_system_t *ev;
     she_server_config_t config;
     she_server_stats_t stats;

@@ -14,6 +14,7 @@
 #include "modules/mod_metrics.h"
 #include "modules/mod_cloud_mesh.h"
 #include "modules/mod_tc_flower.h"
+#include "modules/mod_ssl.h"
 #include "modules/mod_nanocore.h"
 #include "modules/mod_neural_routing.h"
 #include "modules/mod_waveguide.h"
@@ -693,6 +694,29 @@ static void test_auth_and_vhost_hardening(void) {
     free(srv);
 }
 
+static void test_ssl_configuration_validation(void) {
+    she_server_t *srv = (she_server_t *)calloc(1, sizeof(she_server_t));
+    SHE_TEST_ASSERT(srv != NULL, "allocate mock server for mod_ssl unit test");
+    she_plugins_init(srv);
+    she_plugins_register(srv, mod_ssl_plugin_init());
+
+    she_server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ssl_enabled = 0;
+    SHE_TEST_ASSERT(she_ssl_configure(&cfg) == 0 && she_ssl_is_ready() == 0,
+                    "she_ssl_configure leaves TLS unready when ssl_enabled=0");
+
+    cfg.ssl_enabled = 1;
+    cfg.ssl_tls_port = 18443;
+    strcpy(cfg.ssl_cert_file, "/nonexistent/she_missing_cert.pem");
+    strcpy(cfg.ssl_key_file, "/nonexistent/she_missing_key.pem");
+    SHE_TEST_ASSERT(she_ssl_configure(&cfg) != 0 && she_ssl_is_ready() == 0,
+                    "she_ssl_configure fails cleanly when cert/key files are missing");
+
+    she_plugins_cleanup(srv);
+    free(srv);
+}
+
 int main(void) {
     printf("Running SHE C11 Formal Verification & Unit Test Suite...\n");
     test_buffer_subsystem();
@@ -700,6 +724,7 @@ int main(void) {
     test_security_engine();
     test_config_loader_and_plugins();
     test_auth_and_vhost_hardening();
+    test_ssl_configuration_validation();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }

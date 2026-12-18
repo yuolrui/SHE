@@ -6,6 +6,7 @@
 #include "core/she_buffer.h"
 #include "core/she_chunkqueue.h"
 #include "http/she_http_parser.h"
+#include <openssl/ssl.h>
 
 /* Forward declaration */
 typedef struct she_server she_server_t;
@@ -71,6 +72,11 @@ typedef struct she_connection {
     int keep_alive_max_requests;
     int request_count;
     int auth_verified;
+    
+    /* Native OpenSSL TLS state */
+    SSL *ssl;
+    int is_tls;
+    int tls_handshake_done;
     
     /* Response metrics */
     off_t bytes_sent;
