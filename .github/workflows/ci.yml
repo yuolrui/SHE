@@ -1,0 +1,53 @@
+name: SHE CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  c11-engine:
+    name: C11 Engine Build, Unit, ASan & E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & TLS dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential zlib1g-dev libssl-dev openssl python3
+
+      - name: Build C11 engine (strict warnings)
+        run: |
+          make -C c_server clean
+          make -C c_server -j4 CFLAGS="-Wall -Wextra -Werror -O2 -D_GNU_SOURCE -std=c11"
+
+      - name: Run C11 unit tests
+        run: make -C c_server test
+
+      - name: Run AddressSanitizer + UBSan leak checks
+        run: make -C c_server asan
+
+      - name: Run automated E2E security, TLS & protocol suite
+        run: make -C c_server e2e
+
+  studio-workbench:
+    name: Studio TypeScript & Vite Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Vite production bundle
+        run: npm run build

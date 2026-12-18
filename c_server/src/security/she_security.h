@@ -14,7 +14,7 @@ typedef struct she_connection she_connection_t;
 #define SHE_MAX_SECURITY_HEADERS   8
 
 typedef struct she_rate_entry {
-    char ip[48];
+    char ip[64];
     double tokens;
     time_t last_update;
     uint32_t violations;

@@ -87,6 +87,20 @@ interface MtlsSnapshot {
   last_sha256_fp: string;
 }
 
+interface SslStatusSnapshot {
+  module: string;
+  status: string;
+  listener_tls: boolean;
+  tls_port: number;
+  cert_loaded: boolean;
+  connection_encrypted: boolean;
+  tls_termination: string;
+  openssl_version: string;
+  min_tls_version: string;
+  max_tls_version: string;
+  alpn_protocols: string[];
+}
+
 interface CloudMeshSnapshot {
   status: string;
   cluster_id: string;
@@ -1627,6 +1641,7 @@ export const TelemetryDashboard: React.FC = () => {
   const [sandbox, setSandbox] = useState<SandboxSnapshot | null>(null);
   const [proxyPool, setProxyPool] = useState<ProxyPoolSnapshot | null>(null);
   const [mtls, setMtls] = useState<MtlsSnapshot | null>(null);
+  const [sslStatus, setSslStatus] = useState<SslStatusSnapshot | null>(null);
   const [cloudMesh, setCloudMesh] = useState<CloudMeshSnapshot | null>(null);
   const [ioUring, setIoUring] = useState<IoUringSnapshot | null>(null);
   const [xds, setXds] = useState<XdsSnapshot | null>(null);
@@ -1722,12 +1737,13 @@ export const TelemetryDashboard: React.FC = () => {
   const fetchAllTelemetry = useCallback(async (includeExtendedModules = true) => {
     setIsRefreshing(true);
     try {
-      const [mRes, shRes, sbRes, ppRes, mtRes, cmRes] = await Promise.all([
+      const [mRes, shRes, sbRes, ppRes, mtRes, sslRes, cmRes] = await Promise.all([
         queryCEngine<MetricsSnapshot>('/metrics-json'),
         queryCEngine<SelfHealSnapshot>('/self-heal-status?json=1'),
         queryCEngine<SandboxSnapshot>('/sandbox-status?json=1'),
         queryCEngine<ProxyPoolSnapshot>('/proxy-pool-status?json=1'),
         queryCEngine<MtlsSnapshot>('/mtls-status?json=1'),
+        queryCEngine<SslStatusSnapshot>('/ssl-status?json=1'),
         queryCEngine<CloudMeshSnapshot>('/cloud-mesh-status'),
       ]);
 
@@ -1762,6 +1778,7 @@ export const TelemetryDashboard: React.FC = () => {
       if (sbRes.data) setSandbox(sbRes.data);
       if (ppRes.data) setProxyPool(ppRes.data);
       if (mtRes.data) setMtls(mtRes.data);
+      if (sslRes.data) setSslStatus(sslRes.data);
       if (cmRes.data) setCloudMesh(cmRes.data);
 
       if (!includeExtendedModules) return;
@@ -2872,14 +2889,24 @@ export const TelemetryDashboard: React.FC = () => {
 
         <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4 space-y-1.5">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>mTLS SPIFFE Verified</span>
-            <Lock className="w-4 h-4 text-amber-400" />
+            <span>TLS Listener & mTLS</span>
+            <Lock className={`w-4 h-4 ${sslStatus?.listener_tls ? 'text-emerald-400' : 'text-amber-400'}`} />
           </div>
-          <div className="text-2xl font-bold font-mono text-white tabular-nums">
-            {mtls ? mtls.certs_verified.toLocaleString() : '--'}
+          <div className={`text-xl font-bold font-mono tabular-nums ${sslStatus?.listener_tls ? 'text-emerald-400' : 'text-white'}`}>
+            {sslStatus
+              ? sslStatus.listener_tls
+                ? `Native TLS :${sslStatus.tls_port}`
+                : 'Plaintext / Proxy TLS'
+              : mtls
+                ? mtls.certs_verified.toLocaleString()
+                : '--'}
           </div>
-          <div className="text-[11px] font-mono text-slate-400">
-            {mtls ? `${mtls.certs_rejected} rejected · OCSP Stapled` : 'Awaiting OpenSSL...'}
+          <div className="text-[11px] font-mono text-slate-400 truncate">
+            {sslStatus
+              ? `${sslStatus.min_tls_version}-${sslStatus.max_tls_version} · ALPN ${sslStatus.alpn_protocols?.[0] ?? 'http/1.1'} · ${mtls ? mtls.certs_verified : 0} SPIFFE`
+              : mtls
+                ? `${mtls.certs_rejected} rejected · OCSP Stapled`
+                : 'Awaiting OpenSSL...'}
           </div>
         </div>
       </div>

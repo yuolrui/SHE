@@ -2,6 +2,7 @@
 #define SHE_CONNECTION_H
 
 #include <time.h>
+#include <sys/socket.h>
 #include <netinet/in.h>
 #include "core/she_buffer.h"
 #include "core/she_chunkqueue.h"
@@ -50,8 +51,8 @@ typedef enum {
 
 typedef struct she_connection {
     int fd;
-    struct sockaddr_in client_addr;
-    char client_ip[INET_ADDRSTRLEN];
+    struct sockaddr_storage client_addr;
+    char client_ip[64];
     int client_port;
     
     she_con_state_t state;
@@ -100,7 +101,7 @@ typedef she_connection_t connection_t;
 #define CON_STATE_ERROR           SHE_CON_STATE_ERROR
 #define CON_STATE_CLOSE           SHE_CON_STATE_CLOSE
 
-she_connection_t *she_connection_init(int client_fd, struct sockaddr_in *client_addr);
+she_connection_t *she_connection_init(int client_fd, const struct sockaddr_storage *client_addr);
 void she_connection_free(she_connection_t *con);
 void she_connection_reset(she_connection_t *con);
 

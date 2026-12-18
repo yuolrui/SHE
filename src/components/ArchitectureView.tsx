@@ -16,9 +16,20 @@ const STATES: StateInfo[] = [
     id: 'CONNECT',
     name: 'SHE_CON_STATE_CONNECT',
     phase: 'Connection Setup',
-    description: 'New TCP connection accepted by she_net_accept_client(). Sockets are configured with O_NONBLOCK and TCP_NODELAY immediately.',
-    lighttpdConcept: 'In SHE & Lighttpd, connections are decoupled from threads. The listening socket triggers EPOLLIN on epoll_wait, accepting non-blocking client fds without thread overhead.',
+    description: 'New IPv4/IPv6 TCP connection accepted via sockaddr_storage she_net_accept_client(). Configures O_NONBLOCK, TCP_NODELAY, optional OpenSSL SSL_set_accept_state(), and arms Slowloris read timer.',
+    lighttpdConcept: 'In SHE & Lighttpd, connections are decoupled from threads. Multi-worker epoll loops balance connections across cores via kernel SO_REUSEPORT without lock contention.',
     cSnippet: `case SHE_CON_STATE_CONNECT: {
+    if (con->is_tls && !con->tls_handshake_done) {
+        int hs = SSL_accept(con->ssl);
+        if (hs <= 0) {
+            int err = SSL_get_error(con->ssl, hs);
+            if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+                done = 1; break;
+            }
+            con->state = SHE_CON_STATE_ERROR; break;
+        }
+        con->tls_handshake_done = 1;
+    }
     con->state = SHE_CON_STATE_REQUEST_START;
     break;
 }`,
@@ -43,18 +54,17 @@ const STATES: StateInfo[] = [
     id: 'READ',
     name: 'SHE_CON_STATE_READ',
     phase: 'Socket I/O & Security Screening',
-    description: 'Non-blocking recv() reads raw HTTP bytes into con->read_buf. Validates request, applies token-bucket rate limiter, validates Host header, and guards against request smuggling.',
-    lighttpdConcept: 'If recv() returns EAGAIN/EWOULDBLOCK, the engine parks in SHE_CON_STATE_READ and yields control to epoll without blocking any other connections.',
+    description: 'Non-blocking recv() or SSL_read() reads raw HTTP bytes into con->read_buf. Enforces read_timeout_sec (408 Request Timeout), token-bucket rate limiter, Host validation, and smuggling guard.',
+    lighttpdConcept: 'If recv() or SSL_read() needs more bytes (EAGAIN / SSL_ERROR_WANT_READ), the engine parks in SHE_CON_STATE_READ while the header timeout loop guards against slow-trickle attacks.',
     cSnippet: `case SHE_CON_STATE_READ: {
     char buf[SHE_READ_CHUNK_SIZE];
-    ssize_t bytes = recv(con->fd, buf, sizeof(buf), 0);
-    if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-        done = 1; break;
-    }
+    ssize_t bytes = con->ssl
+        ? she_ssl_read_nonblocking(con, buf, sizeof(buf), &want_event)
+        : recv(con->fd, buf, sizeof(buf), 0);
+    if (want_event) { done = 1; break; }
     she_buffer_append_string_len(con->read_buf, buf, bytes);
     int parse_res = she_http_request_parse(&con->request, ...);
     if (parse_res == 1) {
-        /* Token-bucket Rate Limiter check */
         if (!she_security_check_rate_limit(srv->security, con->client_ip)) {
             she_generate_error_response(srv, con, 429);
             con->state = SHE_CON_STATE_WRITE; break;
@@ -115,14 +125,16 @@ const STATES: StateInfo[] = [
     id: 'WRITE',
     name: 'SHE_CON_STATE_WRITE',
     phase: 'Socket I/O (Output)',
-    description: 'Calls she_chunkqueue_write_chunk_to_socket(). Headers are sent via send(MSG_NOSIGNAL), while file payloads use Linux sendfile(2) zero-copy.',
-    lighttpdConcept: 'sendfile(2) transfers bytes straight from page cache to socket buffers inside the Linux kernel, bypassing userspace buffer copying entirely.',
+    description: 'Streams memory/file chunks: plaintext connections use Linux sendfile(2) zero-copy, while native OpenSSL TLS connections segment payloads cleanly through SSL_write().',
+    lighttpdConcept: 'Plaintext paths bypass userspace copying with kernel sendfile(2); TLS paths stream bounded pread() slices via SSL_write() with EPOLLIN/EPOLLOUT renegotiation awareness.',
     cSnippet: `case SHE_CON_STATE_WRITE: {
-    ssize_t w = she_chunkqueue_write_chunk_to_socket(con->write_queue, con->fd);
+    ssize_t w = con->ssl
+        ? she_chunkqueue_write_chunk_ssl(con->write_queue, con->ssl, &want_io)
+        : she_chunkqueue_write_chunk_to_socket(con->write_queue, con->fd);
     if (she_chunkqueue_is_empty(con->write_queue)) {
         con->state = SHE_CON_STATE_RESPONSE_END;
     } else if (w == -1) {
-        done = 1; /* Wait for next EPOLLOUT */
+        done = 1; /* Wait for next epoll readiness */
     }
     break;
 }`,
@@ -203,19 +215,20 @@ export const ArchitectureView: React.FC = () => {
             <div className="flex items-center gap-2 text-xs text-slate-400 font-mono">
               <span className="text-emerald-400 font-bold">SHE: Secure HTTP Engine</span>
               <span aria-hidden="true">·</span>
-              <span>she_ Keyword Prefix</span>
+              <span>IPv4/IPv6 Dual-Stack</span>
               <span aria-hidden="true">·</span>
-              <span>Single-Process Non-Blocking epoll</span>
+              <span>Multi-Worker SO_REUSEPORT epoll</span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
               Secure HTTP Engine (SHE) Architecture
             </h1>
             <p className="text-sm text-slate-300 leading-relaxed">
-              <strong className="text-emerald-400">SHE (Secure HTTP Engine)</strong> is an industrial-grade C web server
-              combining Lighttpd&apos;s iconic 10-state non-blocking finite state machine (FSM) with hardened security subsystems.
-              All types and functions use the standardized <code className="text-emerald-300 font-mono">she_</code> prefix.
-              It features built-in token-bucket IP rate limiting, RFC 7617 HTTP Basic Authentication, virtual host routing,
-              zero-copy <code className="text-emerald-300 font-mono">sendfile(2)</code>, and FastCGI protocol framing.
+              <strong className="text-emerald-400">SHE (Secure HTTP Engine)</strong> is an industrial-grade C11 web server
+              combining Lighttpd&apos;s 10-state non-blocking finite state machine (FSM) with hardened security subsystems.
+              Built with dual-stack <code className="text-emerald-300 font-mono">sockaddr_storage</code> sockets,{' '}
+              <code className="text-emerald-300 font-mono">SO_REUSEPORT</code> pre-forked workers (<code className="text-emerald-300 font-mono">-w</code>),
+              native OpenSSL TLS 1.2/1.3 (<code className="text-emerald-300 font-mono">-S</code>), Slowloris 408 read timeouts,
+              constant-time RFC 7617 Basic Auth, and zero-copy <code className="text-emerald-300 font-mono">sendfile(2)</code>.
             </p>
           </div>
 

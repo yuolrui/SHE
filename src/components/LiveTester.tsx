@@ -170,7 +170,7 @@ const PRESETS = [
     method: 'GET',
     path: '/ssl-status?json=1',
     headers: {},
-    desc: 'mod_ssl OpenSSL 3.0 context status, TLS 1.3 ciphers, and ALPN protocol negotiation (h2, http/1.1).',
+    desc: 'mod_ssl OpenSSL 3.0 context status, native TLS listener state, TLS 1.3 ciphers, and ALPN http/1.1 negotiation.',
   },
   {
     name: 'HTTP/2 Framing & Preface (/h2-status)',
@@ -1949,7 +1949,7 @@ export const LiveTester: React.FC = () => {
 
   const fetchStatus = async () => {
     try {
-      const res = await fetch('/api/c-server/status');
+      const res = await studioFetch('/api/c-server/status');
       if (!res.ok) return;
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) return;
@@ -2128,7 +2128,7 @@ export const LiveTester: React.FC = () => {
                   status?.isRunning ? 'bg-emerald-950/80 text-emerald-400 border border-emerald-800/80' : 'bg-slate-800 text-slate-400'
                 }`}
               >
-                {status?.isRunning ? `PID ${status?.pid} · Active` : 'Stopped'}
+                {status?.isRunning ? (status.pid ? `PID ${status.pid} · Active` : 'Active') : 'Stopped'}
               </span>
             </div>
             <div className="flex items-center gap-2 text-xs text-slate-400 font-mono mt-0.5">
@@ -2137,8 +2137,12 @@ export const LiveTester: React.FC = () => {
               <span>Uptime: {status?.uptime || 0}s</span>
               <span aria-hidden="true">·</span>
               <span className="text-emerald-400 font-semibold">she_security Active</span>
-              <span aria-hidden="true">·</span>
-              <span className="truncate max-w-[180px]">DocRoot: {status?.docRoot}</span>
+              {status?.docRoot && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="truncate max-w-[180px]">DocRoot: {status.docRoot}</span>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -2432,11 +2436,32 @@ export const LiveTester: React.FC = () => {
               </pre>
             ) : (
               <div className="space-y-1">
-                {(status?.logs || []).map((log, idx) => (
-                  <div key={idx} className="text-slate-400 font-mono text-[11px]">
-                    {log}
+                {status?.logs ? (
+                  status.logs.length > 0 ? (
+                    status.logs.map((log, idx) => (
+                      <div key={idx} className="text-slate-400 font-mono text-[11px]">
+                        {log}
+                      </div>
+                    ))
+                  ) : (
+                    <div className="text-slate-500 font-mono text-xs py-8 text-center">
+                      No process logs recorded yet.
+                    </div>
+                  )
+                ) : (
+                  <div className="py-12 text-center space-y-3">
+                    <p className="text-slate-400 text-xs">
+                      Unlock the Studio control plane to inspect C-engine runtime logs.
+                    </p>
+                    <button
+                      onClick={() => openStudioAuthModal('Unlock the Studio control plane to view SHE process logs.')}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono text-emerald-300 bg-emerald-950/60 border border-emerald-800/70 rounded hover:bg-emerald-900/60"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Unlock Studio Logs</span>
+                    </button>
                   </div>
-                ))}
+                )}
               </div>
             )}
           </div>

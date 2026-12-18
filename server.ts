@@ -630,10 +630,12 @@ function scanCSourceFiles(): Array<{ path: string; name: string; folder: string;
 
   const staticMeta: Array<{ folder: string; relPath: string; name: string }> = [
     { folder: 'tests', relPath: 'tests/she_unit_tests.c', name: 'she_unit_tests.c' },
+    { folder: 'tests', relPath: 'tests/e2e_test.py', name: 'e2e_test.py' },
     { folder: 'config', relPath: 'she.conf', name: 'she.conf' },
     { folder: 'build', relPath: 'Makefile', name: 'Makefile' },
     { folder: 'deploy', relPath: 'Dockerfile', name: 'Dockerfile' },
     { folder: 'deploy', relPath: 'docker-compose.yml', name: 'docker-compose.yml' },
+    { folder: 'deploy', relPath: 'deploy/Caddyfile', name: 'deploy/Caddyfile' },
   ];
   for (const m of staticMeta) {
     entries.push(m);

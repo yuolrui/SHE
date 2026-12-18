@@ -1,11 +1,17 @@
 #include "core/she_server.h"
 #include "core/she_config.h"
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <signal.h>
 #include <unistd.h>
-#include <getopt.h>
+
+#define SHE_MAX_WORKERS 32
 
 static volatile sig_atomic_t g_shutdown = 0;
 static volatile sig_atomic_t g_reload = 0;
@@ -29,12 +35,73 @@ static void print_usage(const char *prog) {
     printf("  -S <tls_port>     Dedicated HTTPS TLS listener port (requires ssl.cert & ssl.key)\n");
     printf("  -b <ip>           Bind IP address (default: 0.0.0.0)\n");
     printf("  -d <dir>          Document root directory (default: ./www)\n");
-    printf("  -w <workers>      Worker process count with SO_REUSEPORT (default: 1)\n");
+    printf("  -w <workers>      Worker process count with SO_REUSEPORT (default: 1, max: %d)\n", SHE_MAX_WORKERS);
     printf("  -k <seconds>      Keep-alive timeout in seconds (default: 15)\n");
     printf("  -r <seconds>      Header/request read timeout in seconds (default: 10)\n");
     printf("  -m <connections>  Max simultaneous connections (default: 1024)\n");
     printf("  -v                Verbose mode\n");
     printf("  -h                Show this help message\n");
+}
+
+static int run_worker_instance(const she_server_config_t *config, int worker_idx) {
+    she_server_t *srv = she_server_init(config);
+    if (!srv) {
+        fprintf(stderr, "Failed to initialize SHE server%s\n",
+                worker_idx >= 0 ? " worker" : "");
+        return 1;
+    }
+
+    if (she_server_start(srv) != 0) {
+        she_server_free(srv);
+        return 1;
+    }
+
+    if (worker_idx < 0) {
+        printf("[READY] SHE server started successfully. Press Ctrl+C to terminate.\n");
+    } else {
+        printf("[WORKER #%d pid=%d] SO_REUSEPORT listener ready.\n", worker_idx + 1, (int)getpid());
+    }
+    fflush(stdout);
+
+    while (!g_shutdown && srv->is_running) {
+        if (g_reload) {
+            g_reload = 0;
+            she_server_hot_reload_config(srv, srv->config.config_file);
+            printf("[RELOAD] Zero-downtime SIGHUP config reload completed (#%llu)\n",
+                   (unsigned long long)srv->stats.config_reloads);
+            fflush(stdout);
+        }
+        she_server_step(srv, 100);
+    }
+
+    if (worker_idx < 0) {
+        printf("\n[SHUTDOWN] Draining active connections and terminating SHE gracefully...\n");
+    }
+    she_server_drain_connections(srv, 250);
+
+    if (worker_idx < 0) {
+        printf(" Statistics summary:\n");
+        printf("  Total Connections: %llu\n", (unsigned long long)srv->stats.total_connections);
+        printf("  Total Requests:    %llu\n", (unsigned long long)srv->stats.total_requests);
+        printf("  Bytes Read:        %llu\n", (unsigned long long)srv->stats.bytes_read);
+        printf("  Bytes Written:     %llu\n", (unsigned long long)srv->stats.bytes_written);
+        if (srv->security) {
+            printf("  Rate Limit Blocks: %llu\n", (unsigned long long)srv->security->total_rate_blocks);
+            printf("  Host Rejections:   %llu\n", (unsigned long long)srv->security->total_host_rejections);
+        }
+    } else {
+        printf("[WORKER #%d pid=%d] Drained cleanly (requests=%llu, connections=%llu).\n",
+               worker_idx + 1, (int)getpid(),
+               (unsigned long long)srv->stats.total_requests,
+               (unsigned long long)srv->stats.total_connections);
+    }
+
+    she_server_free(srv);
+    if (worker_idx < 0) {
+        printf("[DONE] Exited cleanly.\n");
+    }
+    fflush(stdout);
+    return 0;
 }
 
 int main(int argc, char *argv[]) {
@@ -120,8 +187,11 @@ int main(int argc, char *argv[]) {
             default:  print_usage(argv[0]); return 1;
         }
     }
+
+    if (config.workers < 1) config.workers = 1;
+    if (config.workers > SHE_MAX_WORKERS) config.workers = SHE_MAX_WORKERS;
     
-    /* Setup signal handlers */
+    /* Setup signal handlers (sa_flags=0 so waitpid wakes up immediately on signals) */
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = sig_handler;
@@ -138,7 +208,8 @@ int main(int argc, char *argv[]) {
     printf(" Port:            %d\n", config.port);
     printf(" Bind Address:    %s\n", config.bind_ip);
     printf(" Document Root:   %s\n", config.document_root);
-    printf(" Workers:         %d (SO_REUSEPORT socket balancing)\n", config.workers > 0 ? config.workers : 1);
+    printf(" Workers:         %d (%s)\n", config.workers,
+           config.workers > 1 ? "multi-worker SO_REUSEPORT pool" : "single-process SO_REUSEPORT");
     printf(" Max Connections: %d\n", config.max_connections);
     printf(" Keep-Alive:      %d s (read timeout: %d s, max %d reqs/con)\n", 
            config.keepalive_timeout_sec, config.read_timeout_sec, config.max_keepalive_requests);
@@ -163,43 +234,86 @@ int main(int argc, char *argv[]) {
     printf(" I/O Model:       Non-blocking epoll + Zero-copy sendfile\n");
     printf(" State Machine:   SHE 10-state non-blocking FSM\n");
     printf("=====================================================\n");
-    
-    she_server_t *srv = she_server_init(&config);
-    if (!srv) {
-        fprintf(stderr, "Failed to initialize SHE server\n");
-        return 1;
+    fflush(stdout);
+
+    if (config.workers <= 1) {
+        return run_worker_instance(&config, -1);
     }
-    
-    if (she_server_start(srv) != 0) {
-        she_server_free(srv);
-        return 1;
+
+    pid_t worker_pids[SHE_MAX_WORKERS];
+    int alive_workers = 0;
+    for (int i = 0; i < SHE_MAX_WORKERS; i++) {
+        worker_pids[i] = -1;
     }
-    
-    printf("[READY] SHE server started successfully. Press Ctrl+C to terminate.\n");
-    
-    while (!g_shutdown && srv->is_running) {
+
+    for (int i = 0; i < config.workers; i++) {
+        fflush(NULL);
+        pid_t pid = fork();
+        if (pid < 0) {
+            fprintf(stderr, "[ERROR] Failed to fork worker #%d: %s\n", i + 1, strerror(errno));
+            g_shutdown = 1;
+            break;
+        }
+        if (pid == 0) {
+            g_shutdown = 0;
+            g_reload = 0;
+            int rc = run_worker_instance(&config, i);
+            _exit(rc);
+        }
+        worker_pids[i] = pid;
+        alive_workers++;
+    }
+
+    if (!g_shutdown && alive_workers == config.workers) {
+        printf("[READY] SHE master (pid=%d) launched %d SO_REUSEPORT workers. Press Ctrl+C to terminate.\n",
+               (int)getpid(), alive_workers);
+        fflush(stdout);
+    }
+
+    int sent_shutdown = 0;
+    int worker_failed = 0;
+    while (alive_workers > 0) {
         if (g_reload) {
             g_reload = 0;
-            she_server_hot_reload_config(srv, srv->config.config_file);
-            printf("[RELOAD] Zero-downtime SIGHUP config reload completed (#%llu)\n",
-                   (unsigned long long)srv->stats.config_reloads);
+            for (int i = 0; i < config.workers; i++) {
+                if (worker_pids[i] > 0) {
+                    kill(worker_pids[i], SIGHUP);
+                }
+            }
         }
-        she_server_step(srv, 100);
+        if (g_shutdown && !sent_shutdown) {
+            sent_shutdown = 1;
+            printf("\n[SHUTDOWN] Master forwarding SIGTERM to %d worker(s)...\n", alive_workers);
+            fflush(stdout);
+            for (int i = 0; i < config.workers; i++) {
+                if (worker_pids[i] > 0) {
+                    kill(worker_pids[i], SIGTERM);
+                }
+            }
+        }
+
+        int status = 0;
+        pid_t exited = waitpid(-1, &status, 0);
+        if (exited < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        for (int i = 0; i < config.workers; i++) {
+            if (worker_pids[i] == exited) {
+                worker_pids[i] = -1;
+                alive_workers--;
+                break;
+            }
+        }
+        if (!sent_shutdown && WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+            worker_failed = 1;
+            g_shutdown = 1;
+        }
     }
-    
-    printf("\n[SHUTDOWN] Draining active connections and terminating SHE gracefully...\n");
-    she_server_drain_connections(srv, 250);
-    printf(" Statistics summary:\n");
-    printf("  Total Connections: %llu\n", (unsigned long long)srv->stats.total_connections);
-    printf("  Total Requests:    %llu\n", (unsigned long long)srv->stats.total_requests);
-    printf("  Bytes Read:        %llu\n", (unsigned long long)srv->stats.bytes_read);
-    printf("  Bytes Written:     %llu\n", (unsigned long long)srv->stats.bytes_written);
-    if (srv->security) {
-        printf("  Rate Limit Blocks: %llu\n", (unsigned long long)srv->security->total_rate_blocks);
-        printf("  Host Rejections:   %llu\n", (unsigned long long)srv->security->total_host_rejections);
-    }
-    
-    she_server_free(srv);
-    printf("[DONE] Exited cleanly.\n");
-    return 0;
+
+    printf("[DONE] All workers exited cleanly.\n");
+    fflush(stdout);
+    return worker_failed ? 1 : 0;
 }

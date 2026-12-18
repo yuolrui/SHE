@@ -16,15 +16,29 @@
 
 #define SHE_READ_CHUNK_SIZE 4096
 
-she_connection_t *she_connection_init(int client_fd, struct sockaddr_in *client_addr) {
+she_connection_t *she_connection_init(int client_fd, const struct sockaddr_storage *client_addr) {
     she_connection_t *con = (she_connection_t *)malloc(sizeof(she_connection_t));
     if (!con) return NULL;
     
     con->fd = client_fd;
     if (client_addr) {
         con->client_addr = *client_addr;
-        inet_ntop(AF_INET, &client_addr->sin_addr, con->client_ip, sizeof(con->client_ip));
-        con->client_port = ntohs(client_addr->sin_port);
+        if (client_addr->ss_family == AF_INET6) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)client_addr;
+            if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+                inet_ntop(AF_INET, &sin6->sin6_addr.s6_addr[12], con->client_ip, sizeof(con->client_ip));
+            } else {
+                inet_ntop(AF_INET6, &sin6->sin6_addr, con->client_ip, sizeof(con->client_ip));
+            }
+            con->client_port = ntohs(sin6->sin6_port);
+        } else if (client_addr->ss_family == AF_INET) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)client_addr;
+            inet_ntop(AF_INET, &sin->sin_addr, con->client_ip, sizeof(con->client_ip));
+            con->client_port = ntohs(sin->sin_port);
+        } else {
+            strcpy(con->client_ip, "unknown");
+            con->client_port = 0;
+        }
     } else {
         memset(&con->client_addr, 0, sizeof(con->client_addr));
         strcpy(con->client_ip, "127.0.0.1");

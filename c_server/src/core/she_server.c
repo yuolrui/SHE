@@ -137,7 +137,8 @@ static void she_server_accept_loop(she_server_t *srv, int listen_fd, int is_tls)
     if (!srv || listen_fd < 0) return;
     
     while (1) {
-        struct sockaddr_in client_addr;
+        struct sockaddr_storage client_addr;
+        memset(&client_addr, 0, sizeof(client_addr));
         int client_fd = she_net_accept_client(listen_fd, &client_addr);
         if (client_fd < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {

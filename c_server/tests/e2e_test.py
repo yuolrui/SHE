@@ -7,8 +7,10 @@ all child processes and temporary artifacts deterministically.
 
 import argparse
 import base64
+import concurrent.futures
 import json
 import os
+import signal
 import socket
 import ssl
 import subprocess
@@ -124,7 +126,7 @@ def stop_proc(proc: subprocess.Popen | None) -> None:
             proc.wait(timeout=2)
 
 
-def write_test_conf(tmp_dir: str, port: int, extra_lines: list[str]) -> str:
+def write_test_conf(tmp_dir: str, port: int, extra_lines: list[str], bind_ip: str = "127.0.0.1") -> str:
     src_conf = os.path.join(C_SERVER_DIR, "she.conf")
     with open(src_conf, "r", encoding="utf-8") as f:
         lines = f.read().splitlines()
@@ -151,7 +153,7 @@ def write_test_conf(tmp_dir: str, port: int, extra_lines: list[str]) -> str:
     filtered.extend(
         [
             f"server.port = {port}",
-            'server.bind = "127.0.0.1"',
+            f'server.bind = "{bind_ip}"',
             "server.read-timeout = 2",
             "security.rate-limit-rate = 40.0",
             "security.rate-limit-burst = 30.0",
@@ -378,7 +380,15 @@ def test_tls_auth_vhost_and_protocol(tmp_dir: str) -> None:
                 raw.extend(chunk)
             assert raw.count(b"HTTP/1.1 200 OK") == 2, f"expected 2 pipelined 200 responses, got {raw.count(b'HTTP/1.1 200 OK')}"
 
-        print("  [PASS] HTTP smuggling guard, Range 206/416 & Keep-Alive pipelining")
+        # POST /index.html must return 405 and force Connection: close to prevent body desync
+        post_code, post_hdrs, _ = raw_http_request(
+            http_port,
+            b"POST /index.html HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\nhello",
+        )
+        assert_eq(post_code, 405, "POST /index.html returns 405 Method Not Allowed")
+        assert_eq(post_hdrs.get("connection"), "close", "405 forces Connection: close to guard Keep-Alive stream")
+
+        print("  [PASS] HTTP smuggling guard, Range 206/416, Keep-Alive pipelining & 405 close")
 
         # 5. Slowloris active trickle attack -> must return 408 Request Timeout
         with socket.create_connection(("127.0.0.1", http_port), timeout=6) as slow:
@@ -481,6 +491,137 @@ def test_studio_control_plane(base_url: str) -> None:
     print("  [PASS] Studio Express control-plane status sanitization, plugin registry & auth gates")
 
 
+def test_ipv6_dual_stack(tmp_dir: str) -> None:
+    if not socket.has_ipv6:
+        print("  [SKIP] IPv6 socket support disabled in Python build")
+        return
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+            http6_port = s.getsockname()[1]
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+            tls6_port = s.getsockname()[1]
+    except OSError:
+        print("  [SKIP] IPv6 loopback (::1) unavailable in container kernel")
+        return
+
+    cert_path, key_path = generate_self_signed_cert(tmp_dir)
+    conf = write_test_conf(
+        tmp_dir,
+        http6_port,
+        [
+            "ssl.enable = 1",
+            f"ssl.tls-port = {tls6_port}",
+            f'ssl.cert = "{cert_path}"',
+            f'ssl.key = "{key_path}"',
+        ],
+        bind_ip="::1",
+    )
+
+    env = os.environ.copy()
+    env["SHE_AUTH_USER"] = TEST_USER
+    env["SHE_AUTH_PASS"] = TEST_PASS
+    proc = subprocess.Popen(
+        [SHE_BIN, "-c", conf, "-p", str(http6_port), "-S", str(tls6_port)],
+        cwd=C_SERVER_DIR,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+    try:
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("::1", http6_port), timeout=0.3):
+                    break
+            except OSError:
+                time.sleep(0.05)
+
+        with socket.create_connection(("::1", http6_port), timeout=5) as sock6:
+            sock6.sendall(f"GET /index.html HTTP/1.1\r\nHost: [::1]:{http6_port}\r\nConnection: close\r\n\r\n".encode("ascii"))
+            code6, _, _ = read_http_response(sock6)
+            assert_eq(code6, 200, "IPv6 HTTP ::1 GET /index.html returns 200")
+
+        ctx = ssl.create_default_context(cafile=cert_path)
+        ctx.check_hostname = False
+        ctx.set_alpn_protocols(["http/1.1"])
+        with socket.create_connection(("::1", tls6_port), timeout=5) as raw6:
+            with ctx.wrap_socket(raw6, server_hostname="localhost") as ssock6:
+                ssock6.sendall(
+                    f"GET /ssl-status?json=1 HTTP/1.1\r\nHost: [::1]:{tls6_port}\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode(
+                        "ascii"
+                    )
+                )
+                c_tls6, _, body6 = read_http_response(ssock6)
+                assert_eq(c_tls6, 200, "IPv6 native OpenSSL HTTPS ::1 /ssl-status?json=1 returns 200")
+                j6 = json.loads(body6.decode("utf-8"))
+                assert_eq(j6["connection_encrypted"], True, "IPv6 HTTPS reports connection_encrypted True")
+    finally:
+        stop_proc(proc)
+    print("  [PASS] IPv6 (::1) HTTP & native OpenSSL TLS dual-stack serving")
+
+
+def test_multi_worker_reuseport(tmp_dir: str) -> None:
+    mw_port = pick_free_port()
+    conf = write_test_conf(tmp_dir, mw_port, [])
+    access_log = os.path.join(C_SERVER_DIR, "logs", "access.log")
+    before_size = os.path.getsize(access_log) if os.path.exists(access_log) else 0
+
+    env = os.environ.copy()
+    env.pop("SHE_AUTH_USER", None)
+    env.pop("SHE_AUTH_PASS", None)
+    proc = subprocess.Popen(
+        [SHE_BIN, "-c", conf, "-p", str(mw_port), "-w", "3"],
+        cwd=C_SERVER_DIR,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        wait_port_ready(mw_port)
+        time.sleep(0.15)
+
+        def hit(idx: int) -> int:
+            code, _, _ = raw_http_request(
+                mw_port,
+                f"GET /index.html?mw_probe={idx} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".encode("ascii"),
+            )
+            return code
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            codes = list(pool.map(hit, range(12)))
+        assert all(c == 200 for c in codes), f"expected all 200 across SO_REUSEPORT workers, got {codes}"
+
+        # SIGHUP forwarded by master -> workers remain healthy
+        proc.send_signal(signal.SIGHUP)
+        time.sleep(0.15)
+        assert_eq(hit(99), 200, "multi-worker request succeeds after master SIGHUP forward")
+
+        # Verify atomic O_APPEND CLF access log lines (no interleaved lines across workers)
+        if os.path.exists(access_log):
+            with open(access_log, "r", encoding="utf-8", errors="replace") as lf:
+                lf.seek(before_size)
+                new_lines = [ln for ln in lf.read().splitlines() if "mw_probe=" in ln]
+            assert len(new_lines) >= 12, f"expected >=12 mw_probe access log lines, got {len(new_lines)}"
+            for ln in new_lines:
+                assert ln.startswith("127.0.0.1 - - ["), f"corrupted CLF line: {ln!r}"
+                assert '"GET /index.html?mw_probe=' in ln, f"interleaved CLF line: {ln!r}"
+
+        proc.terminate()
+        stdout_txt, stderr_txt = proc.communicate(timeout=4)
+        assert_eq(proc.returncode, 0, f"multi-worker master exited cleanly (stderr={stderr_txt!r})")
+        assert "launched 3 SO_REUSEPORT workers" in stdout_txt, "master launched 3 SO_REUSEPORT workers"
+        assert stdout_txt.count("SO_REUSEPORT listener ready.") == 3, "all 3 workers initialized listeners"
+        assert stdout_txt.count("Drained cleanly") == 3, "all 3 workers drained cleanly on SIGTERM"
+    finally:
+        stop_proc(proc)
+    print("  [PASS] Multi-worker SO_REUSEPORT pool (3 workers), SIGHUP reload & atomic CLF access log")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SHE E2E Security & Protocol Regression Suite")
     parser.add_argument("--studio-url", default="", help="Optional Studio Express URL (e.g. http://127.0.0.1:3000)")
@@ -494,6 +635,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="she_e2e_") as tmp_dir:
         test_fail_closed_defaults(tmp_dir)
         test_tls_auth_vhost_and_protocol(tmp_dir)
+        test_ipv6_dual_stack(tmp_dir)
+        test_multi_worker_reuseport(tmp_dir)
         if args.studio_url:
             test_studio_control_plane(args.studio_url.rstrip("/"))
 

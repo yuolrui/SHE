@@ -64,8 +64,9 @@ int she_fsm_verify_invariant(const she_connection_t *con) {
 int she_formal_run_proof_suite(uint32_t *out_checked, uint32_t *out_violations) {
     she_formal_init_defaults();
 
-    struct sockaddr_in dummy_addr;
+    struct sockaddr_storage dummy_addr;
     memset(&dummy_addr, 0, sizeof(dummy_addr));
+    dummy_addr.ss_family = AF_INET;
     she_connection_t *probe = she_connection_init(99, &dummy_addr);
     if (!probe) return -1;
 

@@ -2,9 +2,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <arpa/inet.h>
 
 #include "core/she_buffer.h"
 #include "core/she_config.h"
+#include "core/she_connection.h"
 #include "core/she_server.h"
 #include "http/she_http_parser.h"
 #include "security/she_security.h"
@@ -717,6 +719,38 @@ static void test_ssl_configuration_validation(void) {
     free(srv);
 }
 
+static void test_ipv6_addressing_and_host_validation(void) {
+    she_security_t *sec = she_security_init(NULL);
+    SHE_TEST_ASSERT(sec != NULL, "init security context for IPv6 host check");
+    SHE_TEST_ASSERT(she_security_validate_host(sec, "[::1]:8899") == 1,
+                    "allow bracketed IPv6 loopback Host header");
+    SHE_TEST_ASSERT(she_security_validate_host(sec, "[2001:db8::1]") == 1,
+                    "allow bracketed IPv6 Host header");
+    she_security_free(sec);
+
+    struct sockaddr_storage ss6;
+    memset(&ss6, 0, sizeof(ss6));
+    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss6;
+    sin6->sin6_family = AF_INET6;
+    sin6->sin6_port = htons(51234);
+    inet_pton(AF_INET6, "::1", &sin6->sin6_addr);
+    she_connection_t *c6 = she_connection_init(-1, &ss6);
+    SHE_TEST_ASSERT(c6 != NULL && strcmp(c6->client_ip, "::1") == 0 && c6->client_port == 51234,
+                    "format native IPv6 ::1 client address and port cleanly");
+    she_connection_free(c6);
+
+    struct sockaddr_storage ss_mapped;
+    memset(&ss_mapped, 0, sizeof(ss_mapped));
+    struct sockaddr_in6 *sin6m = (struct sockaddr_in6 *)&ss_mapped;
+    sin6m->sin6_family = AF_INET6;
+    sin6m->sin6_port = htons(51235);
+    inet_pton(AF_INET6, "::ffff:127.0.0.1", &sin6m->sin6_addr);
+    she_connection_t *cm = she_connection_init(-1, &ss_mapped);
+    SHE_TEST_ASSERT(cm != NULL && strcmp(cm->client_ip, "127.0.0.1") == 0 && cm->client_port == 51235,
+                    "normalize IPv4-mapped ::ffff:127.0.0.1 to 127.0.0.1");
+    she_connection_free(cm);
+}
+
 int main(void) {
     printf("Running SHE C11 Formal Verification & Unit Test Suite...\n");
     test_buffer_subsystem();
@@ -725,6 +759,7 @@ int main(void) {
     test_config_loader_and_plugins();
     test_auth_and_vhost_hardening();
     test_ssl_configuration_validation();
+    test_ipv6_addressing_and_host_validation();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }
