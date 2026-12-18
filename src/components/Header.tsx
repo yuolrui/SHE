@@ -119,7 +119,9 @@ export const Header: React.FC<HeaderProps> = ({
               ? 'Unlocked'
               : authSnap.status.configured
               ? 'Unlock Studio'
-              : 'Set Passcode'}
+              : authSnap.status.localSetupAllowed
+              ? 'Set Passcode'
+              : 'Env Auth Required'}
           </span>
         </button>
 

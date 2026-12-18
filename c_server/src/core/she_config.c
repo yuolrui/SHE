@@ -52,6 +52,8 @@ int she_config_load_file(she_server_config_t *cfg, const char *filepath) {
             cfg->max_connections = atoi(val);
         } else if (strcmp(key, "server.keepalive-timeout") == 0) {
             cfg->keepalive_timeout_sec = atoi(val);
+        } else if (strcmp(key, "server.read-timeout") == 0) {
+            cfg->read_timeout_sec = atoi(val);
         } else if (strcmp(key, "server.max-keepalive-requests") == 0) {
             cfg->max_keepalive_requests = atoi(val);
         } else if (strcmp(key, "security.rate-limit-enable") == 0) {

@@ -15,6 +15,7 @@ typedef struct {
     char document_root[512];
     int max_connections;
     int keepalive_timeout_sec;
+    int read_timeout_sec;
     int max_keepalive_requests;
     char server_tag[128];
     int verbose;

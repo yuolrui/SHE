@@ -33,7 +33,7 @@ static she_handler_t she_cloud_mesh_init(she_server_t *srv, she_plugin_t *p) {
 
 static she_handler_t she_cloud_mesh_cleanup(she_server_t *srv, she_plugin_t *p) {
     (void)srv;
-    (void)p;
+    free(p);
     return SHE_HANDLER_GO_ON;
 }
 

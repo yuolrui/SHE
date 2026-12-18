@@ -30,6 +30,7 @@ static void print_usage(const char *prog) {
     printf("  -d <dir>          Document root directory (default: ./www)\n");
     printf("  -w <workers>      Worker process count with SO_REUSEPORT (default: 1)\n");
     printf("  -k <seconds>      Keep-alive timeout in seconds (default: 15)\n");
+    printf("  -r <seconds>      Header/request read timeout in seconds (default: 10)\n");
     printf("  -m <connections>  Max simultaneous connections (default: 1024)\n");
     printf("  -v                Verbose mode\n");
     printf("  -h                Show this help message\n");
@@ -44,6 +45,7 @@ int main(int argc, char *argv[]) {
     strcpy(config.document_root, "./www");
     config.max_connections = 1024;
     config.keepalive_timeout_sec = 15;
+    config.read_timeout_sec = 10;
     config.max_keepalive_requests = 100;
     strcpy(config.server_tag, "SHE/1.0 (Secure HTTP Engine)");
     config.verbose = 1;
@@ -70,7 +72,7 @@ int main(int argc, char *argv[]) {
     }
     
     config.vhost_enabled = 1;
-    strcpy(config.vhost_map, "docs.local:./www/docs,api.local:./www/api,secure.local:./www/secure");
+    strcpy(config.vhost_map, "docs.local:./www/docs,api.local:./www/api,secure.local:./www/secure:auth");
     
     /* Phase 4 defaults */
     config.deflate_enabled = 1;
@@ -82,24 +84,31 @@ int main(int argc, char *argv[]) {
     strcpy(config.proxy_path, "/proxy");
     strcpy(config.proxy_backend, "127.0.0.1:3000");
     
-    /* Auto-load she.conf if present */
-    if (access("she.conf", R_OK) == 0) {
+    /* Pre-scan -c <conf> so explicit CLI flags always override config file values */
+    const char *explicit_conf = NULL;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (strcmp(argv[i], "-c") == 0) {
+            explicit_conf = argv[i + 1];
+        }
+    }
+    if (explicit_conf) {
+        snprintf(config.config_file, sizeof(config.config_file), "%s", explicit_conf);
+        she_config_load_file(&config, explicit_conf);
+    } else if (access("she.conf", R_OK) == 0) {
         snprintf(config.config_file, sizeof(config.config_file), "%s", "she.conf");
         she_config_load_file(&config, "she.conf");
     }
-    
+
     int opt;
-    while ((opt = getopt(argc, argv, "c:p:b:d:w:k:m:vh")) != -1) {
+    while ((opt = getopt(argc, argv, "c:p:b:d:w:k:r:m:vh")) != -1) {
         switch (opt) {
-            case 'c':
-                snprintf(config.config_file, sizeof(config.config_file), "%s", optarg);
-                she_config_load_file(&config, optarg);
-                break;
+            case 'c': break; /* already loaded above */
             case 'p': config.port = atoi(optarg); break;
             case 'b': strncpy(config.bind_ip, optarg, sizeof(config.bind_ip) - 1); break;
             case 'd': strncpy(config.document_root, optarg, sizeof(config.document_root) - 1); break;
             case 'w': config.workers = atoi(optarg); break;
             case 'k': config.keepalive_timeout_sec = atoi(optarg); break;
+            case 'r': config.read_timeout_sec = atoi(optarg); break;
             case 'm': config.max_connections = atoi(optarg); break;
             case 'v': config.verbose = 1; break;
             case 'h': print_usage(argv[0]); return 0;
@@ -126,14 +135,15 @@ int main(int argc, char *argv[]) {
     printf(" Document Root:   %s\n", config.document_root);
     printf(" Workers:         %d (SO_REUSEPORT socket balancing)\n", config.workers > 0 ? config.workers : 1);
     printf(" Max Connections: %d\n", config.max_connections);
-    printf(" Keep-Alive:      %d s (max %d reqs/con)\n", 
-           config.keepalive_timeout_sec, config.max_keepalive_requests);
+    printf(" Keep-Alive:      %d s (read timeout: %d s, max %d reqs/con)\n", 
+           config.keepalive_timeout_sec, config.read_timeout_sec, config.max_keepalive_requests);
     printf(" Security Engine: Active (Token-bucket Rate Limit: %.0f rps, Burst: %.0f)\n",
            config.security_cfg.rate_limit_rps, config.security_cfg.rate_limit_burst);
     printf(" Security Headers: nosniff, SAMEORIGIN, XSS-Protection, Referrer\n");
     printf(" Basic Auth:      Active (%s, %s)\n",
            config.auth_path,
            (config.auth_user[0] && config.auth_pass[0]) ? "credentials configured" : "fail-closed until configured");
+    printf(" TLS Transport:   Plaintext HTTP/1.1 listener (terminate TLS via HTTPS reverse proxy for Basic Auth)\n");
     printf(" Virtual Hosts:   Active (docs.local, api.local, secure.local)\n");
     printf(" FastCGI Gateway: Active (/fastcgi, FastCGI 1.0 upstream client)\n");
     printf(" Gzip Deflate:    Active (RFC 1952 dynamic compression via zlib)\n");

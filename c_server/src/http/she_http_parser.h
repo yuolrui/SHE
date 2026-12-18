@@ -55,6 +55,7 @@ typedef struct {
     
     /* FastCGI / Vhost virtual mapping */
     she_buffer_t *vhost_docroot;
+    int vhost_requires_auth;
 } she_http_request_t;
 
 /* Compatibility typedefs */

@@ -129,6 +129,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <sys/socket.h>
 
 she_server_t *g_she_server = NULL;
 
@@ -189,6 +190,7 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
         strcpy(srv->config.document_root, "./www");
         srv->config.max_connections = 1024;
         srv->config.keepalive_timeout_sec = 15;
+        srv->config.read_timeout_sec = 10;
         srv->config.max_keepalive_requests = 100;
         strcpy(srv->config.server_tag, "SHE/1.0 (Secure HTTP Engine)");
         srv->config.verbose = 1;
@@ -444,15 +446,28 @@ void she_server_close_connection(she_server_t *srv, she_connection_t *con) {
 
 static void she_server_check_timeouts(she_server_t *srv) {
     time_t now = time(NULL);
+    int idle_limit = srv->config.keepalive_timeout_sec > 0 ? srv->config.keepalive_timeout_sec : 15;
+    int read_limit = srv->config.read_timeout_sec > 0 ? srv->config.read_timeout_sec : 10;
+    if (idle_limit < read_limit) {
+        read_limit = idle_limit;
+    }
+
     for (int i = 0; i < srv->max_con_fds; i++) {
         she_connection_t *con = srv->fd_to_con[i];
         if (!con) continue;
-        if ((now - con->state_timestamp) > srv->config.keepalive_timeout_sec) {
+        if (con->state == SHE_CON_STATE_READ &&
+            !she_buffer_is_empty(con->read_buf) &&
+            (now - con->request_start_time) >= read_limit) {
+            /* Slowloris mitigation: respond 408 Request Timeout and close partial requests */
+            static const char resp_408[] =
+                "HTTP/1.1 408 Request Timeout\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n"
+                "\r\n";
+            ssize_t ignored = send(con->fd, resp_408, sizeof(resp_408) - 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+            (void)ignored;
             she_server_close_connection(srv, con);
-        } else if (con->state == SHE_CON_STATE_READ &&
-                   !she_buffer_is_empty(con->read_buf) &&
-                   (now - con->request_start_time) > 10) {
-            /* Slowloris mitigation: enforce strict max header read window */
+        } else if ((now - con->state_timestamp) >= idle_limit) {
             she_server_close_connection(srv, con);
         }
     }
@@ -473,6 +488,7 @@ int she_server_hot_reload_config(she_server_t *srv, const char *conf_path) {
     int loaded = she_config_load_file(&updated, path);
     if (loaded == 0) {
         srv->config.keepalive_timeout_sec = updated.keepalive_timeout_sec;
+        srv->config.read_timeout_sec = updated.read_timeout_sec;
         srv->config.max_keepalive_requests = updated.max_keepalive_requests;
         srv->config.deflate_enabled = updated.deflate_enabled;
         srv->config.deflate_min_size = updated.deflate_min_size;

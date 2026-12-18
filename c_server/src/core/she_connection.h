@@ -70,6 +70,7 @@ typedef struct she_connection {
     int keep_alive;
     int keep_alive_max_requests;
     int request_count;
+    int auth_verified;
     
     /* Response metrics */
     off_t bytes_sent;

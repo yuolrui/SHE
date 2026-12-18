@@ -8,6 +8,12 @@
 #include "core/she_server.h"
 #include "http/she_http_parser.h"
 #include "security/she_security.h"
+#include "modules/mod_auth.h"
+#include "modules/mod_vhost.h"
+#include "modules/mod_status.h"
+#include "modules/mod_metrics.h"
+#include "modules/mod_cloud_mesh.h"
+#include "modules/mod_tc_flower.h"
 #include "modules/mod_nanocore.h"
 #include "modules/mod_neural_routing.h"
 #include "modules/mod_waveguide.h"
@@ -619,12 +625,81 @@ static void test_config_loader_and_plugins(void) {
     SHE_TEST_ASSERT(she_synthetic_diff_prove("nonnilpotent-torsion-paradox", 0ULL, sd_hex, sizeof(sd_hex)) != 0, "chaos: Synthetic Diff blocks nonnilpotent/torsion sheaf or epoch=0");
 }
 
+static void test_auth_and_vhost_hardening(void) {
+    she_server_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    strcpy(cfg.bind_ip, "127.0.0.1");
+    cfg.port = 18999;
+    strcpy(cfg.document_root, "./www");
+    cfg.max_connections = 64;
+    cfg.keepalive_timeout_sec = 15;
+    cfg.read_timeout_sec = 10;
+    strcpy(cfg.server_tag, "SHE-Test/1.0");
+    cfg.auth_enabled = 1;
+    strcpy(cfg.auth_path, "/secure/");
+    strcpy(cfg.auth_user, "unituser");
+    strcpy(cfg.auth_pass, "unitpass12345");
+    cfg.vhost_enabled = 1;
+    strcpy(cfg.vhost_map, "slash.local:./www/secure/,dot.local:./www/secure/.,priv.local:./www/private,tagged.local:./www/docs:auth");
+
+    she_server_t *srv = (she_server_t *)calloc(1, sizeof(she_server_t));
+    SHE_TEST_ASSERT(srv != NULL, "allocate mock server for auth/vhost unit tests");
+    srv->config = cfg;
+    srv->is_running = 1;
+    she_plugins_init(srv);
+    she_plugins_register(srv, mod_vhost_plugin_init());
+    she_plugins_register(srv, mod_auth_plugin_init());
+    she_plugins_register(srv, mod_status_plugin_init());
+    she_plugins_register(srv, mod_metrics_plugin_init());
+    she_plugins_register(srv, mod_cloud_mesh_plugin_init());
+    she_plugins_register(srv, mod_tc_flower_plugin_init());
+
+    const char *protected_reqs[] = {
+        "GET / HTTP/1.1\r\nHost: slash.local\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: dot.local\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: priv.local\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: tagged.local\r\n\r\n",
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /server-status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /tc-status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /tc/rule HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /mesh/announce HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /synthetic-diff/prove HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    };
+
+    for (size_t i = 0; i < sizeof(protected_reqs) / sizeof(protected_reqs[0]); i++) {
+        she_connection_t *con = she_connection_init(-1, NULL);
+        size_t hlen = 0;
+        SHE_TEST_ASSERT(she_http_request_parse(&con->request, protected_reqs[i], strlen(protected_reqs[i]), &hlen) == 1, "parse protected unit request");
+        she_plugins_call_handle_uri_clean(srv, con);
+        she_handler_t res = she_plugins_call_handle_subrequest_start(srv, con);
+        SHE_TEST_ASSERT(res == SHE_HANDLER_FINISHED && con->http_status == 401, "protected vhost/status/action returns 401");
+        she_connection_free(con);
+    }
+
+    /* Public Kubernetes health probe must stay 200 without auth */
+    {
+        she_connection_t *con = she_connection_init(-1, NULL);
+        size_t hlen = 0;
+        const char *hz = "GET /cloud-mesh/healthz HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        SHE_TEST_ASSERT(she_http_request_parse(&con->request, hz, strlen(hz), &hlen) == 1, "parse healthz request");
+        she_plugins_call_handle_uri_clean(srv, con);
+        she_handler_t res = she_plugins_call_handle_subrequest_start(srv, con);
+        SHE_TEST_ASSERT(res == SHE_HANDLER_FINISHED && con->http_status == 200, "cloud-mesh healthz stays public 200");
+        she_connection_free(con);
+    }
+
+    she_plugins_cleanup(srv);
+    free(srv);
+}
+
 int main(void) {
     printf("Running SHE C11 Formal Verification & Unit Test Suite...\n");
     test_buffer_subsystem();
     test_http_parser_and_sanitization();
     test_security_engine();
     test_config_loader_and_plugins();
+    test_auth_and_vhost_hardening();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }

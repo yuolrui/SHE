@@ -85,6 +85,55 @@ function verifySessionToken(authHeader: string | undefined): boolean {
   }
 }
 
+const AUTH_WINDOW_MS = 5 * 60 * 1000;
+const AUTH_MAX_FAILURES = 10;
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function getAuthClientKey(req: express.Request): string {
+  return req.socket?.remoteAddress || req.ip || 'unknown';
+}
+
+function isLocalLoopbackRequest(req: express.Request): boolean {
+  if (req.headers['x-forwarded-for'] || req.headers.forwarded) {
+    return false;
+  }
+  const addr = req.socket?.remoteAddress || '';
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+function checkAuthRateLimit(req: express.Request, res: express.Response): boolean {
+  const now = Date.now();
+  if (authAttempts.size > 1024) {
+    for (const [k, v] of authAttempts.entries()) {
+      if (v.resetAt <= now) authAttempts.delete(k);
+    }
+  }
+  const key = getAuthClientKey(req);
+  const rec = authAttempts.get(key);
+  if (rec && rec.resetAt > now && rec.count >= AUTH_MAX_FAILURES) {
+    const retryAfterSec = Math.max(1, Math.ceil((rec.resetAt - now) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    res.status(429).json({ error: `Too many authentication attempts. Try again in ${retryAfterSec}s.` });
+    return false;
+  }
+  return true;
+}
+
+function recordAuthFailure(req: express.Request) {
+  const now = Date.now();
+  const key = getAuthClientKey(req);
+  const rec = authAttempts.get(key);
+  if (!rec || rec.resetAt <= now) {
+    authAttempts.set(key, { count: 1, resetAt: now + AUTH_WINDOW_MS });
+  } else {
+    rec.count += 1;
+  }
+}
+
+function clearAuthFailures(req: express.Request) {
+  authAttempts.delete(getAuthClientKey(req));
+}
+
 function requireStudioAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
   if (!runtimePasscodeHash) {
     return res.status(401).json({
@@ -106,30 +155,43 @@ app.get('/api/studio-auth/status', (req, res) => {
     configured: Boolean(runtimePasscodeHash),
     authenticated: Boolean(runtimePasscodeHash && verifySessionToken(req.headers.authorization)),
     envConfigured: Boolean(ENV_ADMIN_PASSCODE),
+    localSetupAllowed: !runtimePasscodeHash && isLocalLoopbackRequest(req),
   });
 });
 
 app.post('/api/studio-auth/setup', (req, res) => {
+  if (!checkAuthRateLimit(req, res)) return;
   if (runtimePasscodeHash) {
     return res.status(409).json({ error: 'Studio passcode is already configured' });
   }
+  if (!isLocalLoopbackRequest(req)) {
+    recordAuthFailure(req);
+    return res.status(403).json({
+      error: 'Web passcode initialization is restricted to localhost. Set STUDIO_ADMIN_PASSCODE in the server environment.',
+    });
+  }
   const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
-  if (passcode.length < 6 || passcode.length > 128) {
-    return res.status(400).json({ error: 'Passcode must be between 6 and 128 characters' });
+  if (passcode.length < 12 || passcode.length > 128) {
+    recordAuthFailure(req);
+    return res.status(400).json({ error: 'Passcode must be between 12 and 128 characters' });
   }
   runtimePasscodeHash = hashPasscode(passcode);
+  clearAuthFailures(req);
   appendLog('Configured Studio control-plane passcode');
   res.json({ token: issueSessionToken(), configured: true, authenticated: true });
 });
 
 app.post('/api/studio-auth/login', (req, res) => {
+  if (!checkAuthRateLimit(req, res)) return;
   if (!runtimePasscodeHash) {
     return res.status(400).json({ error: 'Studio passcode has not been initialized yet' });
   }
   const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
   if (!passcode || !verifyPasscode(passcode, runtimePasscodeHash)) {
+    recordAuthFailure(req);
     return res.status(401).json({ error: 'Invalid Studio passcode' });
   }
+  clearAuthFailures(req);
   res.json({ token: issueSessionToken(), configured: true, authenticated: true });
 });
 
@@ -270,11 +332,22 @@ function stopCServerProcess(): Promise<boolean> {
 
 // ----------------- API Endpoints -----------------
 
-app.get('/api/c-server/status', (_req, res) => {
+app.get('/api/c-server/status', (req, res) => {
   const isRunning = Boolean(cServerProcess && !cServerProcess.killed);
   const bin = getCServerBin();
   const binaryExists = fs.existsSync(bin);
   const uptime = isRunning && cServerStartTime ? Math.floor((Date.now() - cServerStartTime) / 1000) : 0;
+  const isAuthed = Boolean(runtimePasscodeHash && verifySessionToken(req.headers.authorization));
+
+  if (!isAuthed) {
+    return res.json({
+      isRunning,
+      binaryExists,
+      engine: 'SHE (Secure HTTP Engine)',
+      port: C_SERVER_PORT,
+      uptime,
+    });
+  }
 
   res.json({
     isRunning,
@@ -634,869 +707,79 @@ const CORE_ENGINE_MODULES = new Set([
   'mod_self_heal',
 ]);
 
-app.get('/api/c-server/plugins', (_req, res) => {
-  const rawPlugins = [
-      {
-        name: 'she_security',
-        version: '1.0',
-        hooks: ['connection_state_machine', 'response_start'],
-        desc: 'Security hardening subsystem: IP token-bucket rate limiter, Host injection guard, smuggling check & defense headers',
-        active: true,
-      },
-      {
-        name: 'mod_auth',
-        version: '1.0',
-        hooks: ['handle_subrequest_start'],
-        desc: 'HTTP Basic Authentication (RFC 7617) protecting sensitive directory endpoints (/secure/, /admin/)',
-        active: true,
-      },
-      {
-        name: 'mod_vhost',
-        version: '1.0',
-        hooks: ['init', 'handle_uri_clean'],
-        desc: 'Virtual Host routing mapping Host headers (docs.local, api.local, secure.local) to isolated docroots',
-        active: true,
-      },
-      {
-        name: 'mod_fastcgi',
-        version: '1.0',
-        hooks: ['handle_subrequest_start'],
-        desc: 'FastCGI 1.0 binary upstream client protocol record generator & telemetry (/fastcgi)',
-        active: true,
-      },
-      {
-        name: 'mod_status',
-        version: '1.0',
-        hooks: ['handle_subrequest_start'],
-        desc: 'Internal runtime performance metrics & online HTML/JSON status monitor (/server-status)',
-        active: true,
-      },
-      {
-        name: 'mod_indexfile',
-        version: '1.0',
-        hooks: ['handle_subrequest_start'],
-        desc: 'Configurable fallback cascade for index files (index.html, index.htm, default.html)',
-        active: true,
-      },
-      {
-        name: 'mod_dirlisting',
-        version: '1.0',
-        hooks: ['handle_subrequest_start'],
-        desc: 'Automatic interactive HTML directory indexing for directories without index files',
-        active: true,
-      },
-      {
-        name: 'mod_accesslog',
-        version: '1.0',
-        hooks: ['init', 'handle_response_done', 'cleanup'],
-        desc: 'Apache / Lighttpd standard Combined Log Format (CLF) request logging to logs/access.log',
-        active: true,
-      },
-      {
-        name: 'mod_deflate',
-        version: '1.0',
-        hooks: ['handle_subrequest_start', 'response_start'],
-        desc: 'RFC 1952 dynamic Gzip Content-Encoding HTTP compression via zlib (reduces payload size by up to 75%)',
-        active: true,
-      },
-      {
-        name: 'mod_rewrite',
-        version: '1.0',
-        hooks: ['init', 'handle_uri_clean'],
-        desc: 'URL rewriting engine supporting transparent internal rewrites and HTTP 301/302 redirects with Location header',
-        active: true,
-      },
-      {
-        name: 'mod_proxy',
-        version: '1.0',
-        hooks: ['handle_subrequest_start'],
-        desc: 'Reverse Proxy Gateway with X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Proto header interception',
-        active: true,
-      },
-      {
-        name: 'mod_websocket',
-        version: '1.0',
-        hooks: ['handle_subrequest_start'],
-        desc: 'RFC 6455 WebSocket Handshake Engine: Sec-WebSocket-Accept token hashing (SHA-1+Base64) & 101 Switching Protocols (/ws)',
-        active: true,
-      },
-      {
-        name: 'mod_ssl',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'OpenSSL 3.0 TLS 1.3 / 1.2 Transport Security & ALPN protocol negotiation (advertises h2 and http/1.1)',
-        active: true,
-      },
-      {
-        name: 'mod_http2',
-        version: '1.0',
-        hooks: ['handle_subrequest_start'],
-        desc: 'HTTP/2 (RFC 9113) 24-byte client connection preface parser & 9-byte binary frame header engine (/h2-status)',
-        active: true,
-      },
-      {
-        name: 'mod_wasm',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'WebAssembly Serverless Edge Function Runtime (WASM 1.0 embedded sandbox for microservices & transforms)',
-        active: true,
-      },
-      {
-        name: 'mod_ebpf',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'eBPF / XDP Kernel Bypass Packet Acceleration & DDoS Mitigation Shield with dynamic BPF IP maps (/ebpf-status)',
-        active: true,
-      },
-      {
-        name: 'mod_acme',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'RFC 8555 Automated Certificate Management Environment Engine (Let\'s Encrypt http-01 challenge responder & auto-renew)',
-        active: true,
-      },
-      {
-        name: 'mod_quic',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'RFC 9000 QUIC Transport Protocol & RFC 9114 HTTP/3 Multiplexer with QPACK compression and Alt-Svc negotiation (/quic-status)',
-        active: true,
-      },
-      {
-        name: 'mod_wireguard',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Zero-Trust Noise Protocol VPN & WireGuard Mesh Subsystem with in-kernel cryptokey routing table (/wireguard-status)',
-        active: true,
-      },
-      {
-        name: 'mod_grpc',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'gRPC over HTTP/2 & Protocol Buffers Binary Transcoding Gateway with 5-byte length-prefixed framing (/grpc-status, /grpc/transcode)',
-        active: true,
-      },
-      {
-        name: 'mod_ai_gateway',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Multi-Tenant AI Gateway & LLM Streaming Proxy (SSE /v1/chat/completions, token quotas & TTFT telemetry /ai-gateway-status)',
-        active: true,
-      },
-      {
-        name: 'mod_raft',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Raft Distributed Consensus State Machine with in-memory replicated log sync & cluster leader election (/raft-status, /raft/propose)',
-        active: true,
-      },
-      {
-        name: 'mod_otel',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'OpenTelemetry Distributed Tracing with W3C Trace Context (traceparent) injection, span recorder & OTLP export (/otel-status)',
-        active: true,
-      },
-      {
-        name: 'mod_dpdk',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'DPDK 100GbE Line-Rate Kernel Bypass PMD Subsystem (Poll Mode Driver, RSS Multi-Queue & Hardware Offload /dpdk-status)',
-        active: true,
-      },
-      {
-        name: 'mod_tc_flower',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Linux eBPF TC (Traffic Control) Flower Classifier & Micro-burst Sub-Nanosecond Policer (/tc-status, /tc/rule)',
-        active: true,
-      },
-      {
-        name: 'mod_hw_mesh',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Hardware-Accelerated Linux kTLS Crypto Offload & Distributed BGP EVPN Anycast Mesh Routing (/mesh-status, /mesh/announce)',
-        active: true,
-      },
-      {
-        name: 'mod_pqc',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'NIST FIPS 203/204 Post-Quantum Hybrid Cryptography (ML-KEM-768/1024 Kyber & ML-DSA-65 Dilithium /pqc-status, /pqc/encapsulate)',
-        active: true,
-      },
-      {
-        name: 'mod_http4',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Experimental HTTP/4 Multi-Carrier Carrier-Aggregation Engine (Fiber, 5G mmWave, LEO Satellite, WiFi-7 /http4-status, /http4/send)',
-        active: true,
-      },
-      {
-        name: 'mod_terabit_fabric',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: '1.6 Tbps Multi-Wavelength DWDM Optical Bypass Fabric & Sub-10ms Protection Switchover (/fabric-status, /fabric/switch-path)',
-        active: true,
-      },
-      {
-        name: 'mod_qkd',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'BB84/E91 Quantum Key Distribution Single-Photon Mesh with Real-Time QBER Eavesdropping Detection (/qkd-status, /qkd/consume-key)',
-        active: true,
-      },
-      {
-        name: 'mod_nanocore',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Sub-Atomic Lock-Free Nanocore Slab Allocator with Sub-10ns Latency & Zero Lock Contention (/nanocore-status, /nanocore/bench)',
-        active: true,
-      },
-      {
-        name: 'mod_neural_routing',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Neural Predictive Congestion Routing Engine with INT8 SIMD Real-Time Rerouting (/neural-routing-status, /neural/predict)',
-        active: true,
-      },
-      {
-        name: 'mod_waveguide',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Holonomic Silicon Photonic Waveguide Spatial Routing with Picosecond Zero-E/O Switching (/waveguide-status, /waveguide/route)',
-        active: true,
-      },
-      {
-        name: 'mod_dtn_bundle',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'RFC 5050 / BPv7 Disruption-Tolerant Networking Interplanetary Store-and-Forward Gateway (/dtn-status, /dtn/dispatch)',
-        active: true,
-      },
-      {
-        name: 'mod_planetary_grid',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Terawatt Clean-Energy Load-Following Compute Placement & Surface Code QEC Attestation (/grid-status, /grid/balance)',
-        active: true,
-      },
-      {
-        name: 'mod_self_heal',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Autonomous Self-Healing Watchdog, Zero-Downtime SIGHUP Config Hot-Reload & Graceful Drain (/self-heal-status, /self-heal/reload)',
-        active: true,
-      },
-      {
-        name: 'mod_sandbox',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'seccomp-bpf & Landlock ABI Syscall Capability Sandboxing & /proc/self/status Audit (/sandbox-status, /sandbox/audit)',
-        active: true,
-      },
-      {
-        name: 'mod_metrics',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Real-Time Prometheus OpenMetrics (/metrics) Exporter & Live Telemetry Snapshot (/metrics, /metrics-json)',
-        active: true,
-      },
-      {
-        name: 'mod_proxy_pool',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Persistent Upstream Keep-Alive TCP Connection Pool & eBPF SOCKMAP Kernel Socket Splice (/proxy-pool-status, /proxy-pool/acquire)',
-        active: true,
-      },
-      {
-        name: 'mod_mtls',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'OpenSSL 3.0 Mutual TLS (mTLS) SPIFFE/X.509 Client Certificate Chain Verifier (/mtls-status, /mtls/verify)',
-        active: true,
-      },
-      {
-        name: 'mod_cloud_mesh',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Containerized Cloud Mesh Sidecar & Kubernetes Healthz/Readyz Probe Controller (/cloud-mesh-status, /cloud-mesh/healthz, /cloud-mesh/readyz)',
-        active: true,
-      },
-      {
-        name: 'mod_io_uring',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Linux io_uring SQPOLL Asynchronous Ring & Registered Fixed-Buffer Zero-Copy I/O Backend (/uring-status, /uring/submit)',
-        active: true,
-      },
-      {
-        name: 'mod_xds',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Autonomous Multi-Region xDS Control Plane, Canary Splitting & Circuit-Breaker Engine (/xds-status, /xds/sync, /xds/canary)',
-        active: true,
-      },
-      {
-        name: 'mod_profiler',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Real-Time eBPF Folded-Stack Flamegraph Profiler & Alertmanager Webhook Evaluator (/profiler-status, /profiler/capture)',
-        active: true,
-      },
-      {
-        name: 'mod_dpu_offload',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Hardware SmartNIC DPU (BlueField-3 DOCA) Regex WAF & TLS Flow Table Offload (/dpu-status, /dpu/offload)',
-        active: true,
-      },
-      {
-        name: 'mod_zk_attest',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Sovereign Zero-Knowledge (zk-SNARK / Groth16) Request Compliance Attestation Engine (/zk-status, /zk/prove)',
-        active: true,
-      },
-      {
-        name: 'mod_rdma',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'RDMA RoCEv2 Zero-Copy Cross-Rack Chunkqueue DMA Transfer Engine (/rdma-status, /rdma/post-send)',
-        active: true,
-      },
-      {
-        name: 'mod_cpo',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Co-Packaged Optics (CPO) 3.2 Tbps Rack-Scale Silicon Photonics Interconnect & Laser Tuner (/cpo-status, /cpo/tune)',
-        active: true,
-      },
-      {
-        name: 'mod_bbrv3',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Autonomous eBPF BBRv3 + Neural Pacing Hybrid Congestion Controller (/bbr-status, /bbr/pace)',
-        active: true,
-      },
-      {
-        name: 'mod_formal_fsm',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start', 'handle_response_done'],
-        desc: 'Autonomous Connection FSM Runtime Invariant Checker & Formal Proof Kernel (/formal-status, /formal/verify)',
-        active: true,
-      },
-      {
-        name: 'mod_afxdp',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'AF_XDP Zero-Copy User-Space Ring Bridge with 4K UMEM Descriptor Recycling (/afxdp-status, /afxdp/bind)',
-        active: true,
-      },
-      {
-        name: 'mod_federation',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Cross-Cluster Raft-Backed Declarative Policy Federation & Autonomous SLA Failover (/federation-status, /federation/sync)',
-        active: true,
-      },
-      {
-        name: 'mod_replay',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start', 'handle_response_done'],
-        desc: 'End-to-End Deterministic Request & FSM Replay Tracer for Post-Mortem Verification (/replay-status, /replay/verify)',
-        active: true,
-      },
-      {
-        name: 'mod_enclave',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Confidential Compute Enclave Attestation (AMD SEV-SNP / Intel TDX) with OpenSSL SHA-256 Quote Measurements (/enclave-status, /enclave/attest)',
-        active: true,
-      },
-      {
-        name: 'mod_neuro_edge',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Neuromorphic Spike-Timing (STDP) Event-Driven L7 Anomaly Classifier (/neuro-status, /neuro/spike)',
-        active: true,
-      },
-      {
-        name: 'mod_keyvault',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Hardware-Sealed Ephemeral TLS Session Key Enclave Vault using OpenSSL RAND_bytes & SHA-256 Sealing (/keyvault-status, /keyvault/seal)',
-        active: true,
-      },
-      {
-        name: 'mod_gpu_tee',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Confidential GPU TEE Tensor Pipeline Attestation & NVLink Isolation for H100/B200 Inference (/gpu-tee-status, /gpu-tee/attest)',
-        active: true,
-      },
-      {
-        name: 'mod_mldsa_mesh',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Hybrid ML-DSA-87 + Ed25519 Zero-Trust Control Plane Signatures via OpenSSL EVP_PKEY_ED25519 (/mldsa-status, /mldsa/verify)',
-        active: true,
-      },
-      {
-        name: 'mod_rdma_snap',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Deterministic Cross-Region RDMA State Snapshot Replication & SHA-256 Merkle Checkpoints (/rdma-snap-status, /rdma-snap/commit)',
-        active: true,
-      },
-      {
-        name: 'mod_cxl_fabric',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'CXL 3.1 Coherent Rack-Scale Memory Pool & Zero-Copy KV Cache Fabric (/cxl-status, /cxl/alloc)',
-        active: true,
-      },
-      {
-        name: 'mod_orbital_mesh',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Optical LEO/MEO Inter-Satellite Laser Link (OISL) Mesh with Doppler Compensation (/orbital-status, /orbital/route)',
-        active: true,
-      },
-      {
-        name: 'mod_mpc_telemetry',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Hardware-Enforced Confidential 3-Party SPDZ Telemetry Aggregator via OpenSSL RAND_bytes & SHA-256 (/mpc-status, /mpc/aggregate)',
-        active: true,
-      },
-      {
-        name: 'mod_cxl_rdma',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Zero-Copy CXL 3.1 + 800G RoCEv2 RDMA Coherent Cross-Rack Tensor Bridge (/cxl-rdma-status, /cxl-rdma/bridge)',
-        active: true,
-      },
-      {
-        name: 'mod_orbital_qkd',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Orbital-to-Terrestrial BB84 Quantum Key Distribution Relay Handoff via OpenSSL CSPRNG & SHA-256 (/orbital-qkd-status, /orbital-qkd/handoff)',
-        active: true,
-      },
-      {
-        name: 'mod_policy_synth',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Autonomous Zero-Trust Formal Policy Synthesis & Live eBPF Verifier with SHA-256 QED Proofs (/policy-synth-status, /policy-synth/compile)',
-        active: true,
-      },
-      {
-        name: 'mod_photonic_allreduce',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Silicon Photonic Coherent Ring-AllReduce Collective Engine across 1.6 Tbps CPO/CXL Fabrics (/photonic-allreduce-status, /photonic-allreduce/step)',
-        active: true,
-      },
-      {
-        name: 'mod_tee_ledger',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Hardware-Attested Sovereign TEE Immutable SHA-256 Merkle Audit Ledger (/tee-ledger-status, /tee-ledger/append)',
-        active: true,
-      },
-      {
-        name: 'mod_chaos_governor',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Autonomous eBPF Chaos Injection & Zero-Loss Live Traffic Draining Governor with 50% Blast Cap (/chaos-governor-status, /chaos-governor/inject)',
-        active: true,
-      },
-      {
-        name: 'mod_photonic_hv',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Photonic Bare-Metal Hypervisor Slicing Zero-Copy CXL/CPO Virtual Fabrics per Tenant (/photonic-hv-status, /photonic-hv/slice)',
-        active: true,
-      },
-      {
-        name: 'mod_threshold_bft',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Threshold ML-DSA-87 + BFT Consensus Checkpoints Across LEO/Terrestrial Edge POPs (/threshold-bft-status, /threshold-bft/seal)',
-        active: true,
-      },
-      {
-        name: 'mod_carbon_sla',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Hardware Telemetry Carbon-Footprint SLA Optimizer with Real-Time Eco Throttling (/carbon-sla-status, /carbon-sla/route)',
-        active: true,
-      },
-      {
-        name: 'mod_zk_optical',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Line-Rate Zero-Knowledge Optical Packet Switch with SHA-256 Policy Proofs (/zk-optical-status, /zk-optical/route)',
-        active: true,
-      },
-      {
-        name: 'mod_sovereign_migrate',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Autonomous Cross-Jurisdiction Sovereign Enclave Workload Migration Mesh (/sovereign-migrate-status, /sovereign-migrate/move)',
-        active: true,
-      },
-      {
-        name: 'mod_thermal_guard',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Closed-Loop Hardware Power & Thermal Telemetry Anomaly Guard (/thermal-guard-status, /thermal-guard/check)',
-        active: true,
-      },
-      {
-        name: 'mod_qrepeater',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Multi-Hop Cislunar Quantum Entanglement Repeater & Bell-Pair Fidelity Broker (/qrepeater-status, /qrepeater/swap)',
-        active: true,
-      },
-      {
-        name: 'mod_photonic_sched',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Deterministic Photonic Kernel Time-Slot Scheduler with Picosecond Jitter Bounds (/photonic-sched-status, /photonic-sched/tick)',
-        active: true,
-      },
-      {
-        name: 'mod_verifiable_ai',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Hardware-Rooted Chained SHA-256 Verifiable AI Inference Receipt Engine (/verifiable-ai-status, /verifiable-ai/attest)',
-        active: true,
-      },
-      {
-        name: 'mod_orbital_cluster',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Autonomous Solar Orbital Optical AI Training Cluster Consensus & Checkpoint Router (/orbital-cluster-status, /orbital-cluster/sync)',
-        active: true,
-      },
-      {
-        name: 'mod_microcode_evolve',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Self-Evolving Formal-Verified FPGA/eBPF Dataplane Microcode Synthesizer (/microcode-evolve-status, /microcode-evolve/synth)',
-        active: true,
-      },
-      {
-        name: 'mod_bio_quorum',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Multi-Party Post-Quantum Biometric Hardware Root Quorum Governor (/bio-quorum-status, /bio-quorum/authorize)',
-        active: true,
-      },
-      {
-        name: 'mod_agi_fabric',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Planetary AGI Sovereign Tensor Fabric Coherence & Boundary Router (/agi-fabric-status, /agi-fabric/dispatch)',
-        active: true,
-      },
-      {
-        name: 'mod_silicon_heal',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Self-Healing Photonic Silicon Interconnect Lane Sparing & Femtosecond Clock Recovery (/silicon-heal-status, /silicon-heal/recover)',
-        active: true,
-      },
-      {
-        name: 'mod_zk_invariance',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Continuous Zero-Knowledge Formal Policy Invariance Prover (/zk-invariance-status, /zk-invariance/prove)',
-        active: true,
-      },
-      {
-        name: 'mod_cryo_switch',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Sub-Kelvin Cryogenic Superconducting Optical Packet Switching Controller (/cryo-switch-status, /cryo-switch/route)',
-        active: true,
-      },
-      {
-        name: 'mod_lagrange_relay',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Deep-Space Lagrange-Point Coherent DTN/HTTP Optical Relay Scheduler (/lagrange-relay-status, /lagrange-relay/sync)',
-        active: true,
-      },
-      {
-        name: 'mod_cheri_mte',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Hardware-Enforced Post-Quantum CHERI/MTE Capability Memory Tagging Engine (/cheri-mte-status, /cheri-mte/seal)',
-        active: true,
-      },
-      {
-        name: 'mod_swarm_beam',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Heliopause Dyson-Swarm Optical Beam-Steering & Inter-AU HTTP Frame Scheduler (/swarm-beam-status, /swarm-beam/steer)',
-        active: true,
-      },
-      {
-        name: 'mod_neutrino_ledger',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Radiation-Hardened Triple-Modular Post-Quantum Consensus Ledger (/neutrino-ledger-status, /neutrino-ledger/commit)',
-        active: true,
-      },
-      {
-        name: 'mod_rtl_equiv',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Continuous Hardware RTL-to-C11 Formal Equivalence Self-Verification Engine (/rtl-equiv-status, /rtl-equiv/verify)',
-        active: true,
-      },
-      {
-        name: 'mod_oort_lens',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Solar Gravitational-Lens Coherent Laser Relay Alignment & Doppler Framing (/oort-lens-status, /oort-lens/align)',
-        active: true,
-      },
-      {
-        name: 'mod_adiabatic_gate',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Reversible Adiabatic Superconducting Logic Power-Envelope Governor (/adiabatic-gate-status, /adiabatic-gate/budget)',
-        active: true,
-      },
-      {
-        name: 'mod_micro_hv_synth',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Autonomous Zero-Defect C11 Micro-Hypervisor Synthesis with Coq/SMT Proofs (/micro-hv-status, /micro-hv/synth)',
-        active: true,
-      },
-      {
-        name: 'mod_pulsar_clock',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Relativistic Millisecond-Pulsar Barycentric Clock Synchronization & Doppler-Free Framing (/pulsar-clock-status, /pulsar-clock/sync)',
-        active: true,
-      },
-      {
-        name: 'mod_vacuum_tdm',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Vacuum-Squeezed Quantum-Noise-Limited Attosecond Optical TDM Arbiter (/vacuum-tdm-status, /vacuum-tdm/allocate)',
-        active: true,
-      },
-      {
-        name: 'mod_causal_cone',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Light-Cone Causal-Order Formal HTTP State Replication Ledger (/causal-cone-status, /causal-cone/commit)',
-        active: true,
-      },
-      {
-        name: 'mod_anyon_braid',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Non-Abelian Fibonacci Anyon Topological Braiding Cryptographic Handoff Router (/anyon-braid-status, /anyon-braid/seal)',
-        active: true,
-      },
-      {
-        name: 'mod_holographic_mirror',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Zero-Entropy Holographic Bulk-Boundary HTTP State Mirroring Fabric (/holographic-mirror-status, /holographic-mirror/sync)',
-        active: true,
-      },
-      {
-        name: 'mod_lean_prover',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Continuous SMT/Lean4 Formal Verification across Multi-Parsec Relays (/lean-prover-status, /lean-prover/check)',
-        active: true,
-      },
-      {
-        name: 'mod_floquet_qec',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Floquet Honeycomb Dynamic Quantum Error-Correcting Lattice Router (/floquet-qec-status, /floquet-qec/stabilize)',
-        active: true,
-      },
-      {
-        name: 'mod_kramers_shaper',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Kramers-Kronig Causal Dispersion-Engineered Zero-Latency Optical Shaper (/kramers-shaper-status, /kramers-shaper/shape)',
-        active: true,
-      },
-      {
-        name: 'mod_hott_kernel',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Homotopy Type Theory Univalent HTTP State Equivalence Kernel Prover (/hott-kernel-status, /hott-kernel/prove)',
-        active: true,
-      },
-      {
-        name: 'mod_yang_mills',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Yang-Mills Non-Abelian Gauge-Invariant Multipath Flux-Tube Router (/yang-mills-status, /yang-mills/confine)',
-        active: true,
-      },
-      {
-        name: 'mod_casimir_switch',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Casimir-Vacuum Repulsive Zero-Friction Nanophotonic Switch Matrix (/casimir-switch-status, /casimir-switch/actuate)',
-        active: true,
-      },
-      {
-        name: 'mod_topos_ledger',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Grothendieck Topos Sheaf-Cohomological Distributed HTTP State Consensus (/topos-ledger-status, /topos-ledger/glue)',
-        active: true,
-      },
-      {
-        name: 'mod_string_net',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Levin-Wen Non-Perturbative String-Net Condensed Optical Routing Fabric (/string-net-status, /string-net/fuse)',
-        active: true,
-      },
-      {
-        name: 'mod_bekenstein_buf',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Bekenstein-Bound Horizon Entropy-Absorbing Zero-Drop Packet Buffer (/bekenstein-buf-status, /bekenstein-buf/absorb)',
-        active: true,
-      },
-      {
-        name: 'mod_omega_prover',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Inductive Omega Fixed-Point Self-Verifying C11 Dataplane Prover (/omega-prover-status, /omega-prover/prove)',
-        active: true,
-      },
-      {
-        name: 'mod_mera_router',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'MERA Multi-Scale Entanglement Renormalization Holographic Optical Router (/mera-router-status, /mera-router/renormalize)',
-        active: true,
-      },
-      {
-        name: 'mod_schwinger_amp',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Schwinger-Pair QED Vacuum Zero-Attenuation Optical Relay Matrix (/schwinger-amp-status, /schwinger-amp/amplify)',
-        active: true,
-      },
-      {
-        name: 'mod_martinlof_kernel',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Constructive Martin-Lof Dependent Type Theory C11 Dataplane Kernel Verifier (/martinlof-kernel-status, /martinlof-kernel/check)',
-        active: true,
-      },
-      {
-        name: 'mod_tqft_cobordism',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'TQFT Atiyah-Segal Topological Cobordism HTTP Stream Stitching Fabric (/tqft-cobordism-status, /tqft-cobordism/glue)',
-        active: true,
-      },
-      {
-        name: 'mod_symplectic_noether',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Noether-Conserved Symplectic Phase-Space Zero-Loss Packet Router (/symplectic-noether-status, /symplectic-noether/conserve)',
-        active: true,
-      },
-      {
-        name: 'mod_cubical_modal',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Modal HoTT Cubical Coherence-Verified C11 Dataplane State Prover (/cubical-modal-status, /cubical-modal/prove)',
-        active: true,
-      },
-      {
-        name: 'mod_segal_space',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Grothendieck Infinity-Groupoid Segal-Space Homotopy-Coherent Routing Fabric (/segal-space-status, /segal-space/route)',
-        active: true,
-      },
-      {
-        name: 'mod_landauer_buf',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Landauer-Limit Zero-Joule Reversible Ballistic Packet Switching Array (/landauer-buf-status, /landauer-buf/switch)',
-        active: true,
-      },
-      {
-        name: 'mod_bisim_guard',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Coinductive Guarded Bisimulation Equivalence C11 Dataplane Verifier (/bisim-guard-status, /bisim-guard/prove)',
-        active: true,
-      },
-      {
-        name: 'mod_operad_router',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Dendroidal Infinity-Operad Multi-Tree Optical HTTP Routing Hypergraph (/operad-router-status, /operad-router/route)',
-        active: true,
-      },
-      {
-        name: 'mod_hawking_page',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Hawking-Page Holographic Bulk-Phase Adaptive Congestion Balancer (/hawking-page-status, /hawking-page/balance)',
-        active: true,
-      },
-      {
-        name: 'mod_directed_univ',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Directed Univalence Computational Equivalence C11 Dataplane Verifier (/directed-univ-status, /directed-univ/prove)',
-        active: true,
-      },
-      {
-        name: 'mod_derived_stack',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Derived Algebraic-Geometry Etale Descent Optical HTTP Routing Mesh (/derived-stack-status, /derived-stack/route)',
-        active: true,
-      },
-      {
-        name: 'mod_keldysh_buf',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Schwinger-Keldysh Closed-Time-Path Zero-Action Optical Packet Buffer (/keldysh-buf-status, /keldysh-buf/buffer)',
-        active: true,
-      },
-      {
-        name: 'mod_synthetic_diff',
-        version: '1.0',
-        hooks: ['init', 'cleanup', 'handle_subrequest_start'],
-        desc: 'Synthetic Differential Infinity-Sheaf Tangent-Bundle C11 Dataplane Verifier (/synthetic-diff-status, /synthetic-diff/prove)',
-        active: true,
-      },
+function scanRegisteredPlugins(): Array<{
+  name: string;
+  version: string;
+  hooks: string[];
+  desc: string;
+  active: boolean;
+  tier: 'core' | 'simulated';
+  simulated: boolean;
+}> {
+  const plugins: Array<{
+    name: string;
+    version: string;
+    hooks: string[];
+    desc: string;
+    active: boolean;
+    tier: 'core' | 'simulated';
+    simulated: boolean;
+  }> = [
+    {
+      name: 'she_security',
+      version: '1.0',
+      hooks: ['connection_state_machine', 'response_start'],
+      desc: 'Security hardening subsystem: bounded IP token-bucket rate limiter, Host injection guard, smuggling check & defense headers',
+      active: true,
+      tier: 'core',
+      simulated: false,
+    },
   ];
-  const plugins = rawPlugins.map((p) => ({
-    ...p,
-    tier: CORE_ENGINE_MODULES.has(p.name) ? 'core' : 'simulated',
-    simulated: !CORE_ENGINE_MODULES.has(p.name),
-  }));
-  res.json({ plugins });
+
+  const serverFile = path.resolve(C_SERVER_DIR, 'src/core/she_server.c');
+  const modulesDir = path.resolve(C_SERVER_DIR, 'src/modules');
+  const orderedModNames: string[] = [];
+
+  if (fs.existsSync(serverFile)) {
+    const serverSrc = fs.readFileSync(serverFile, 'utf-8');
+    const regMatches = serverSrc.matchAll(/she_plugins_register\(\s*srv\s*,\s*([a-z0-9_]+)_plugin_init\(\)\s*\)/g);
+    for (const m of regMatches) {
+      orderedModNames.push(m[1]);
+    }
+  }
+
+  for (const modName of orderedModNames) {
+    const modPath = path.resolve(modulesDir, `${modName}.c`);
+    if (!modPath.startsWith(modulesDir + path.sep) || !fs.existsSync(modPath)) continue;
+    const src = fs.readFileSync(modPath, 'utf-8');
+
+    const nameMatch = src.match(/p(?:\.|->)name\s*=\s*"([^"]+)"/);
+    const descMatch = src.match(/p(?:\.|->)description\s*=\s*"([^"]+)"/);
+    const hooks: string[] = [];
+    for (const hookName of ['init', 'cleanup', 'handle_uri_clean', 'handle_subrequest_start', 'handle_response_done']) {
+      if (new RegExp(`p(?:\\.|->)${hookName}\\s*=`).test(src)) {
+        hooks.push(hookName);
+      }
+    }
+
+    const pluginName = nameMatch ? nameMatch[1] : modName;
+    const isCore = CORE_ENGINE_MODULES.has(pluginName);
+    plugins.push({
+      name: pluginName,
+      version: '1.0',
+      hooks,
+      desc: descMatch ? descMatch[1] : `SHE modular plugin (${pluginName})`,
+      active: true,
+      tier: isCore ? 'core' : 'simulated',
+      simulated: !isCore,
+    });
+  }
+
+  return plugins;
+}
+
+app.get('/api/c-server/plugins', (_req, res) => {
+  res.json({ plugins: scanRegisteredPlugins() });
 });
 
 app.get('/api/c-server/download', requireStudioAuth, (_req, res) => {
@@ -1548,5 +831,25 @@ async function startServer() {
     console.log(`Web application running on http://0.0.0.0:${PORT}`);
   });
 }
+
+function terminateCServerSync() {
+  if (cServerProcess && !cServerProcess.killed) {
+    try {
+      cServerProcess.kill('SIGTERM');
+    } catch {
+      // Ignore cleanup errors on exit
+    }
+  }
+}
+
+process.on('SIGTERM', () => {
+  terminateCServerSync();
+  process.exit(0);
+});
+process.on('SIGINT', () => {
+  terminateCServerSync();
+  process.exit(0);
+});
+process.on('exit', terminateCServerSync);
 
 startServer();

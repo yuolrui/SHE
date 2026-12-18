@@ -4,6 +4,7 @@ export interface StudioAuthStatus {
   configured: boolean;
   authenticated: boolean;
   envConfigured: boolean;
+  localSetupAllowed: boolean;
 }
 
 type Listener = () => void;
@@ -13,6 +14,7 @@ let authStatus: StudioAuthStatus = {
   configured: false,
   authenticated: false,
   envConfigured: false,
+  localSetupAllowed: false,
 };
 let authModalOpen = false;
 let authNotice: string | null = null;
@@ -68,6 +70,7 @@ export async function refreshStudioAuthStatus(): Promise<StudioAuthStatus> {
         configured: Boolean(data.configured),
         authenticated: Boolean(data.authenticated),
         envConfigured: Boolean(data.envConfigured),
+        localSetupAllowed: Boolean(data.localSetupAllowed),
       };
       if (!authStatus.authenticated && inMemoryToken) {
         inMemoryToken = null;
@@ -91,7 +94,12 @@ export async function setupStudioPasscode(passcode: string): Promise<{ ok: boole
     return { ok: false, error: data.error || 'Failed to configure passcode' };
   }
   inMemoryToken = data.token;
-  authStatus = { configured: true, authenticated: true, envConfigured: false };
+  authStatus = {
+    configured: true,
+    authenticated: true,
+    envConfigured: false,
+    localSetupAllowed: false,
+  };
   authModalOpen = false;
   authNotice = null;
   notify();

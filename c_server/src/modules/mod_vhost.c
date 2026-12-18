@@ -8,6 +8,7 @@
 typedef struct {
     char hostname[128];
     char docroot[256];
+    int requires_auth;
 } she_vhost_entry_t;
 
 #define MAX_VHOSTS 16
@@ -21,12 +22,15 @@ static void parse_vhost_map(const char *map_str) {
         /* Default virtual hosts */
         strncpy(g_vhosts[0].hostname, "docs.local", sizeof(g_vhosts[0].hostname) - 1);
         strncpy(g_vhosts[0].docroot, "./www/docs", sizeof(g_vhosts[0].docroot) - 1);
+        g_vhosts[0].requires_auth = 0;
         
         strncpy(g_vhosts[1].hostname, "api.local", sizeof(g_vhosts[1].hostname) - 1);
         strncpy(g_vhosts[1].docroot, "./www/api", sizeof(g_vhosts[1].docroot) - 1);
+        g_vhosts[1].requires_auth = 0;
         
         strncpy(g_vhosts[2].hostname, "secure.local", sizeof(g_vhosts[2].hostname) - 1);
         strncpy(g_vhosts[2].docroot, "./www/secure", sizeof(g_vhosts[2].docroot) - 1);
+        g_vhosts[2].requires_auth = 1;
         
         g_vhost_count = 3;
         return;
@@ -36,16 +40,36 @@ static void parse_vhost_map(const char *map_str) {
     strncpy(buf, map_str, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
     
-    char *token = strtok(buf, ",");
+    char *saveptr = NULL;
+    char *token = strtok_r(buf, ",", &saveptr);
     while (token && g_vhost_count < MAX_VHOSTS) {
+        while (*token == ' ' || *token == '\t') token++;
         char *colon = strchr(token, ':');
         if (colon) {
             *colon = '\0';
+            char *root_part = colon + 1;
+            int req_auth = 0;
+
+            /* Support optional trailing :auth / :protected / :public flag */
+            char *opt_colon = strrchr(root_part, ':');
+            if (opt_colon) {
+                const char *flag = opt_colon + 1;
+                if (strcasecmp(flag, "auth") == 0 || strcasecmp(flag, "protected") == 0) {
+                    req_auth = 1;
+                    *opt_colon = '\0';
+                } else if (strcasecmp(flag, "public") == 0) {
+                    req_auth = 0;
+                    *opt_colon = '\0';
+                }
+            }
+
+            memset(&g_vhosts[g_vhost_count], 0, sizeof(g_vhosts[g_vhost_count]));
             strncpy(g_vhosts[g_vhost_count].hostname, token, sizeof(g_vhosts[0].hostname) - 1);
-            strncpy(g_vhosts[g_vhost_count].docroot, colon + 1, sizeof(g_vhosts[0].docroot) - 1);
+            strncpy(g_vhosts[g_vhost_count].docroot, root_part, sizeof(g_vhosts[0].docroot) - 1);
+            g_vhosts[g_vhost_count].requires_auth = req_auth;
             g_vhost_count++;
         }
-        token = strtok(NULL, ",");
+        token = strtok_r(NULL, ",", &saveptr);
     }
 }
 
@@ -66,6 +90,7 @@ static she_handler_t mod_vhost_uri_clean(she_server_t *srv, she_connection_t *co
     for (size_t i = 0; i < g_vhost_count; i++) {
         if (strcasecmp(host_only, g_vhosts[i].hostname) == 0) {
             she_buffer_copy_string(con->request.vhost_docroot, g_vhosts[i].docroot);
+            con->request.vhost_requires_auth = g_vhosts[i].requires_auth;
             break;
         }
     }

@@ -40,6 +40,8 @@ static int base64_decode(const char *src, size_t src_len, char *dst, size_t dst_
     return (int)di;
 }
 
+#include <limits.h>
+
 static int path_matches_prefix(const char *path, const char *prefix) {
     if (!path || !prefix || !*prefix) return 0;
     char norm_prefix[256];
@@ -53,46 +55,145 @@ static int path_matches_prefix(const char *path, const char *prefix) {
             (strncmp(path, norm_prefix, plen) == 0 && (path[plen] == '/' || path[plen] == '\0')));
 }
 
-static int vhost_docroot_is_protected(const char *docroot, const char *configured_prefix) {
-    if (!docroot || !*docroot) return 0;
-    /* Match trailing directory segment against protected zones such as /secure or /admin */
-    const char *slash = strrchr(docroot, '/');
-    const char *tail = slash ? slash : docroot;
-    if (path_matches_prefix(tail, "/secure") || path_matches_prefix(tail, "/admin")) {
-        return 1;
+static void strip_trailing_dots_and_slashes(char *buf) {
+    size_t len = strlen(buf);
+    while (len > 1) {
+        if (buf[len - 1] == '/') {
+            buf[--len] = '\0';
+        } else if (len >= 2 && buf[len - 2] == '/' && buf[len - 1] == '.') {
+            buf[len - 2] = '\0';
+            len -= 2;
+            if (len == 0) {
+                buf[0] = '/';
+                buf[1] = '\0';
+                len = 1;
+            }
+        } else {
+            break;
+        }
     }
-    if (configured_prefix && *configured_prefix && path_matches_prefix(tail, configured_prefix)) {
+}
+
+static int path_zone_requires_auth(const char *rel_or_uri, const char *configured_prefix) {
+    if (!rel_or_uri || !*rel_or_uri) return 0;
+    if ((configured_prefix && path_matches_prefix(rel_or_uri, configured_prefix)) ||
+        path_matches_prefix(rel_or_uri, "/secure") ||
+        path_matches_prefix(rel_or_uri, "/admin") ||
+        path_matches_prefix(rel_or_uri, "/private")) {
         return 1;
     }
     return 0;
 }
 
-static int is_mutating_admin_endpoint(const char *uri) {
+static int vhost_docroot_is_protected(she_server_t *srv, she_connection_t *con, const char *configured_prefix) {
+    if (!srv || !con) return 0;
+    if (con->request.vhost_requires_auth) {
+        return 1;
+    }
+    const char *docroot = she_buffer_cstr(con->request.vhost_docroot);
+    if (!docroot || !*docroot) return 0;
+
+    char real_base[PATH_MAX];
+    char real_vhost[PATH_MAX];
+    const char *base_cfg = srv->config.document_root[0] ? srv->config.document_root : "./www";
+
+    if (realpath(base_cfg, real_base) != NULL && realpath(docroot, real_vhost) != NULL) {
+        size_t blen = strlen(real_base);
+        if (strncmp(real_vhost, real_base, blen) != 0 ||
+            (real_vhost[blen] != '\0' && real_vhost[blen] != '/')) {
+            /* Any vhost pointing outside global document_root requires auth unless explicitly marked :public */
+            return 1;
+        }
+        const char *rel = real_vhost + blen;
+        if (*rel == '\0') {
+            return 0;
+        }
+        if (path_zone_requires_auth(rel, configured_prefix)) {
+            return 1;
+        }
+        return 0;
+    }
+
+    /* Fallback if directory does not exist yet: normalize trailing '/' and '/.' segments */
+    char norm_doc[512];
+    snprintf(norm_doc, sizeof(norm_doc), "%s", docroot);
+    strip_trailing_dots_and_slashes(norm_doc);
+    const char *slash = strrchr(norm_doc, '/');
+    const char *tail = slash ? slash : norm_doc;
+    return path_zone_requires_auth(tail, configured_prefix);
+}
+
+int mod_auth_is_public_probe(const char *uri) {
     if (!uri) return 0;
-    static const char *const protected_ops[] = {
-        "/self-heal/reload",
-        "/raft/propose",
-        "/pqc/encapsulate",
-        "/ebpf/blacklist",
-        "/uring/submit",
-        "/xds/canary",
-        "/xds/sync",
-        "/acme/renew",
-        "/proxy-pool/acquire",
-        "/proxy-pool/release",
-        "/sandbox/audit",
-        "/qkd/consume-key",
+    if (strcmp(uri, "/cloud-mesh/healthz") == 0 ||
+        strcmp(uri, "/cloud-mesh/readyz") == 0 ||
+        strncmp(uri, "/.well-known/acme-challenge/", 28) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static int is_protected_module_or_status_endpoint(const char *uri) {
+    if (!uri || !*uri) return 0;
+    if (mod_auth_is_public_probe(uri)) return 0;
+
+    size_t ulen = strlen(uri);
+    if (ulen > 7 && strcmp(uri + ulen - 7, "-status") == 0) {
+        return 1;
+    }
+    if (strcmp(uri, "/metrics") == 0 ||
+        strcmp(uri, "/metrics-json") == 0 ||
+        strcmp(uri, "/server-status") == 0 ||
+        strcmp(uri, "/h3-test") == 0 ||
+        strcmp(uri, "/ws") == 0 ||
+        strcmp(uri, "/proxy") == 0 ||
+        strcmp(uri, "/fastcgi") == 0 ||
+        strcmp(uri, "/upstream") == 0 ||
+        strncmp(uri, "/ws/", 4) == 0 ||
+        strncmp(uri, "/websocket", 10) == 0 ||
+        strncmp(uri, "/proxy/", 7) == 0 ||
+        strncmp(uri, "/fastcgi/", 9) == 0 ||
+        strncmp(uri, "/v1/", 4) == 0) {
+        return 1;
+    }
+
+    static const char *const module_action_prefixes[] = {
+        "/acme/", "/adiabatic-gate/", "/afxdp/", "/agi-fabric/", "/ai/",
+        "/anyon-braid/", "/bbr/", "/bekenstein-buf/", "/bio-quorum/", "/bisim-guard/",
+        "/carbon-sla/", "/casimir-switch/", "/causal-cone/", "/chaos-governor/",
+        "/cheri-mte/", "/cloud-mesh/", "/cpo/", "/cryo-switch/", "/cubical-modal/",
+        "/cxl/", "/cxl-rdma/", "/derived-stack/", "/directed-univ/", "/dpdk/",
+        "/dpu/", "/dtn/", "/ebpf/", "/edge/", "/enclave/", "/fabric/",
+        "/federation/", "/floquet-qec/", "/formal/", "/gpu-tee/", "/grid/",
+        "/grpc/", "/hawking-page/", "/holographic-mirror/", "/hott-kernel/",
+        "/http4/", "/keldysh-buf/", "/keyvault/", "/kramers-shaper/",
+        "/lagrange-relay/", "/landauer-buf/", "/lean-prover/", "/martinlof-kernel/",
+        "/mera-router/", "/mesh/", "/micro-hv/", "/microcode-evolve/", "/mldsa/",
+        "/mpc/", "/mtls/", "/nanocore/", "/neural/", "/neuro/", "/neutrino-ledger/",
+        "/omega-prover/", "/oort-lens/", "/operad-router/", "/orbital/",
+        "/orbital-cluster/", "/orbital-qkd/", "/photonic-allreduce/",
+        "/photonic-hv/", "/photonic-sched/", "/policy-synth/", "/pqc/",
+        "/profiler/", "/proxy-pool/", "/pulsar-clock/", "/qkd/", "/qrepeater/",
+        "/raft/", "/rdma/", "/rdma-snap/", "/replay/", "/rtl-equiv/",
+        "/sandbox/", "/schwinger-amp/", "/segal-space/", "/self-heal/",
+        "/silicon-heal/", "/sovereign-migrate/", "/string-net/", "/swarm-beam/",
+        "/symplectic-noether/", "/synthetic-diff/", "/tc/", "/tee-ledger/",
+        "/thermal-guard/", "/threshold-bft/", "/topos-ledger/", "/tqft-cobordism/",
+        "/uring/", "/vacuum-tdm/", "/verifiable-ai/", "/wasm/", "/waveguide/",
+        "/wireguard/", "/xds/", "/yang-mills/", "/zk/", "/zk-invariance/",
+        "/zk-optical/",
         NULL
     };
-    for (int i = 0; protected_ops[i] != NULL; i++) {
-        if (strcmp(uri, protected_ops[i]) == 0) {
+    for (int i = 0; module_action_prefixes[i] != NULL; i++) {
+        size_t plen = strlen(module_action_prefixes[i]);
+        if (strncmp(uri, module_action_prefixes[i], plen) == 0) {
             return 1;
         }
     }
     return 0;
 }
 
-static void send_401_unauthorized(she_server_t *srv, she_connection_t *con) {
+void mod_auth_send_401(she_server_t *srv, she_connection_t *con) {
     con->http_status = 401;
     srv->stats.status_401++;
     
@@ -139,56 +240,21 @@ static void send_401_unauthorized(she_server_t *srv, she_connection_t *con) {
     con->state = SHE_CON_STATE_RESPONSE_START;
 }
 
-static she_handler_t mod_auth_subrequest_start(she_server_t *srv, she_connection_t *con, void *p_data) {
-    (void)p_data;
-    const char *uri = she_buffer_cstr(con->request.uri_path);
-    if (!uri) return SHE_HANDLER_GO_ON;
-    
-    int is_protected = 0;
-    const char *conf_path = (srv->config.auth_enabled && srv->config.auth_path[0] != '\0')
-                            ? srv->config.auth_path : NULL;
-
-    /* 1. URI prefix protection */
-    if ((conf_path && path_matches_prefix(uri, conf_path)) ||
-        path_matches_prefix(uri, "/secure") ||
-        path_matches_prefix(uri, "/admin")) {
-        is_protected = 1;
-    }
-
-    /* 2. Effective virtual host docroot protection (prevents Host: secure.local bypass) */
-    if (!is_protected && !she_buffer_is_empty(con->request.vhost_docroot)) {
-        const char *vhost_root = she_buffer_cstr(con->request.vhost_docroot);
-        if (vhost_docroot_is_protected(vhost_root, conf_path)) {
-            is_protected = 1;
-        }
-    }
-
-    /* 3. State-changing control/module endpoints always require auth */
-    if (!is_protected && is_mutating_admin_endpoint(uri)) {
-        is_protected = 1;
-    }
-    
-    if (!is_protected) {
-        return SHE_HANDLER_GO_ON;
-    }
-
-    /* Fail closed when credentials are not configured */
+int mod_auth_verify_request(she_server_t *srv, she_connection_t *con) {
+    if (!srv || !con) return 0;
     const char *user = srv->config.auth_user;
     const char *pass = srv->config.auth_pass;
     if (!user || !*user || !pass || !*pass) {
-        send_401_unauthorized(srv, con);
-        return SHE_HANDLER_FINISHED;
+        return 0;
     }
     
-    /* Check Authorization header */
     const char *auth_hdr = she_buffer_cstr(con->request.authorization);
     if (!auth_hdr || !*auth_hdr) {
         auth_hdr = she_http_request_get_header(&con->request, "Authorization");
     }
     
     if (!auth_hdr || strncasecmp(auth_hdr, "Basic ", 6) != 0) {
-        send_401_unauthorized(srv, con);
-        return SHE_HANDLER_FINISHED;
+        return 0;
     }
     
     const char *b64 = auth_hdr + 6;
@@ -197,28 +263,62 @@ static she_handler_t mod_auth_subrequest_start(she_server_t *srv, she_connection
     char creds[160];
     int creds_len = base64_decode(b64, strlen(b64), creds, sizeof(creds));
     if (creds_len <= 0) {
-        send_401_unauthorized(srv, con);
-        return SHE_HANDLER_FINISHED;
+        return 0;
     }
     
     char expected[160];
     int expected_len = snprintf(expected, sizeof(expected), "%s:%s", user, pass);
     if (expected_len <= 0 || (size_t)expected_len >= sizeof(expected)) {
         OPENSSL_cleanse(creds, sizeof(creds));
-        send_401_unauthorized(srv, con);
-        return SHE_HANDLER_FINISHED;
+        return 0;
     }
     
     int auth_ok = ((size_t)creds_len == (size_t)expected_len &&
                    CRYPTO_memcmp(creds, expected, (size_t)expected_len) == 0);
     OPENSSL_cleanse(creds, sizeof(creds));
     OPENSSL_cleanse(expected, sizeof(expected));
+    return auth_ok;
+}
 
-    if (!auth_ok) {
-        send_401_unauthorized(srv, con);
+static she_handler_t mod_auth_subrequest_start(she_server_t *srv, she_connection_t *con, void *p_data) {
+    (void)p_data;
+    const char *uri = she_buffer_cstr(con->request.uri_path);
+    if (!uri) return SHE_HANDLER_GO_ON;
+
+    con->auth_verified = 0;
+
+    int is_protected = 0;
+    const char *conf_path = (srv->config.auth_enabled && srv->config.auth_path[0] != '\0')
+                            ? srv->config.auth_path : NULL;
+
+    /* 1. URI zone protection (/secure, /admin, /private, configured auth.path) */
+    if (path_zone_requires_auth(uri, conf_path)) {
+        is_protected = 1;
+    }
+
+    /* 2. Canonicalized VHost docroot protection (realpath + explicit :auth tag) */
+    if (!is_protected && vhost_docroot_is_protected(srv, con, conf_path)) {
+        is_protected = 1;
+    }
+
+    /* 3. All status/telemetry/action endpoints across modules require auth */
+    if (!is_protected && is_protected_module_or_status_endpoint(uri)) {
+        is_protected = 1;
+    }
+
+    if (mod_auth_verify_request(srv, con)) {
+        con->auth_verified = 1;
+    }
+
+    if (!is_protected) {
+        return SHE_HANDLER_GO_ON;
+    }
+
+    if (!con->auth_verified) {
+        mod_auth_send_401(srv, con);
         return SHE_HANDLER_FINISHED;
     }
-    
+
     /* Credentials valid, proceed */
     return SHE_HANDLER_GO_ON;
 }

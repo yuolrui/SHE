@@ -44,6 +44,7 @@ she_connection_t *she_connection_init(int client_fd, struct sockaddr_in *client_
     con->keep_alive = 1;
     con->keep_alive_max_requests = 100;
     con->request_count = 0;
+    con->auth_verified = 0;
     con->bytes_sent = 0;
     
     con->next = NULL;
@@ -66,6 +67,7 @@ static void she_connection_prepare_next_request(she_connection_t *con) {
     if (!con) return;
     she_http_request_reset(&con->request);
     con->http_status = 0;
+    con->auth_verified = 0;
     she_buffer_reset(con->response_headers);
     she_chunkqueue_reset(con->write_queue);
     con->bytes_sent = 0;
@@ -108,6 +110,7 @@ static const char *she_http_status_reason(int status) {
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 408: return "Request Timeout";
         case 414: return "URI Too Long";
         case 416: return "Range Not Satisfiable";
         case 429: return "Too Many Requests";
@@ -244,6 +247,7 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     }
                     
                     srv->stats.bytes_read += bytes;
+                    con->request_start_time = time(NULL);
                     she_buffer_append_string_len(con->read_buf, buf, (size_t)bytes);
                 } else {
                     /* Drain any additional available socket bytes without blocking if first parse incomplete */

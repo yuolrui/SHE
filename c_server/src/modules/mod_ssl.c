@@ -109,6 +109,8 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 "{\n"
                 "  \"module\": \"mod_ssl\",\n"
                 "  \"status\": \"%s\",\n"
+                "  \"listener_tls\": false,\n"
+                "  \"tls_termination\": \"external-https-reverse-proxy\",\n"
                 "  \"openssl_version\": \"%s\",\n"
                 "  \"min_tls_version\": \"TLSv1.2\",\n"
                 "  \"max_tls_version\": \"TLSv1.3\",\n"
@@ -119,7 +121,7 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 "    \"TLS_AES_128_GCM_SHA256\"\n"
                 "  ]\n"
                 "}\n",
-                g_ssl_ctx ? "active" : "disabled",
+                g_ssl_ctx ? "context_ready_plaintext_listener" : "disabled",
                 OpenSSL_version(OPENSSL_VERSION));
         } else {
             body_len = snprintf(body, sizeof(body),
@@ -132,11 +134,12 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 "  .badge{background:#064e3b;color:#6ee7b7;padding:3px 8px;border-radius:4px;font-size:11px;font-weight:bold;}\n"
                 "</style></head>\n"
                 "<body><div class=\"card\">\n"
-                "  <span class=\"badge\">TLS 1.3 / OPENSSL 3.0</span>\n"
+                "  <span class=\"badge\">TLS CONTEXT READY · EXTERNAL PROXY TERMINATION</span>\n"
                 "  <h2>SHE Transport Layer Security Subsystem (mod_ssl)</h2>\n"
                 "  <pre>"
                 "Engine:             %s\n"
                 "OpenSSL Version:    %s\n"
+                "Listener Mode:      Plaintext HTTP/1.1 (terminate TLS at HTTPS reverse proxy for Basic Auth)\n"
                 "Supported Versions: TLSv1.2, TLSv1.3\n"
                 "ALPN Protocols:     h2, http/1.1\n"
                 "TLS 1.3 Ciphers:    TLS_AES_256_GCM_SHA384\n"

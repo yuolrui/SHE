@@ -46,6 +46,7 @@ void she_http_request_reset(she_http_request_t *req) {
     req->range_end = -1;
     req->content_length = -1;
     req->keep_alive = 0;
+    req->vhost_requires_auth = 0;
     
     for (size_t i = 0; i < req->header_count; i++) {
         she_buffer_reset(req->headers[i].key);
