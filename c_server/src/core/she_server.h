@@ -3,11 +3,14 @@
 
 #include <time.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <sys/types.h>
 #include "event/she_fdevent.h"
 #include "core/she_connection.h"
 #include "modules/she_plugin.h"
 #include "security/she_security.h"
+
+#define SHE_MAX_WORKERS 32
 
 typedef struct {
     char bind_ip[64];
@@ -87,7 +90,52 @@ typedef struct {
     /* Phase 13 self-healing & reload metrics */
     uint64_t config_reloads;
     time_t last_reload_time;
+
+    /* WebSocket & Cluster Supervisor metrics */
+    uint64_t ws_handshakes;
+    uint64_t ws_frames_rx;
+    uint64_t ws_frames_tx;
+    uint32_t ws_active_sessions;
+    uint64_t rate_blocks;
+    uint64_t host_rejections;
+    uint64_t worker_restarts;
+    uint32_t active_workers;
 } she_server_stats_t;
+
+typedef struct {
+    _Atomic uint64_t total_connections;
+    _Atomic uint64_t total_requests;
+    _Atomic uint32_t worker_active_connections[SHE_MAX_WORKERS];
+    _Atomic uint32_t worker_ws_sessions[SHE_MAX_WORKERS];
+    _Atomic uint32_t worker_ready[SHE_MAX_WORKERS];
+    _Atomic uint64_t bytes_read;
+    _Atomic uint64_t bytes_written;
+    _Atomic uint64_t status_200;
+    _Atomic uint64_t status_206;
+    _Atomic uint64_t status_301;
+    _Atomic uint64_t status_302;
+    _Atomic uint64_t status_304;
+    _Atomic uint64_t status_400;
+    _Atomic uint64_t status_401;
+    _Atomic uint64_t status_403;
+    _Atomic uint64_t status_404;
+    _Atomic uint64_t status_405;
+    _Atomic uint64_t status_429;
+    _Atomic uint64_t status_500;
+    _Atomic uint64_t requests_compressed;
+    _Atomic uint64_t bytes_compressed_saved;
+    _Atomic uint64_t requests_proxied;
+    _Atomic uint64_t config_reloads;
+    _Atomic uint64_t rate_blocks;
+    _Atomic uint64_t host_rejections;
+    _Atomic uint64_t ws_handshakes;
+    _Atomic uint64_t ws_frames_rx;
+    _Atomic uint64_t ws_frames_tx;
+    _Atomic uint64_t worker_restarts;
+    _Atomic uint32_t active_workers;
+    _Atomic time_t start_time;
+    _Atomic time_t last_reload_time;
+} she_shared_stats_t;
 
 struct she_server {
     int srv_socket;
@@ -112,6 +160,8 @@ typedef she_server_stats_t server_stats_t;
 typedef she_server_t server_t;
 
 extern she_server_t *g_she_server;
+extern she_shared_stats_t *g_she_shared_stats;
+extern int g_she_worker_slot;
 #define g_server g_she_server
 
 she_server_t *she_server_init(const she_server_config_t *cfg);
@@ -123,6 +173,24 @@ int she_server_hot_reload_config(she_server_t *srv, const char *conf_path);
 int she_server_drain_connections(she_server_t *srv, int max_wait_ms);
 
 void she_server_close_connection(she_server_t *srv, she_connection_t *con);
+
+/* Synchronized local + shared-memory telemetry helpers */
+void she_stats_inc_connection(she_server_t *srv);
+void she_stats_dec_connection(she_server_t *srv);
+void she_stats_inc_request(she_server_t *srv);
+void she_stats_add_bytes_read(she_server_t *srv, uint64_t bytes);
+void she_stats_add_bytes_written(she_server_t *srv, uint64_t bytes);
+void she_stats_inc_status(she_server_t *srv, int status);
+void she_stats_inc_compressed(she_server_t *srv, uint64_t bytes_saved);
+void she_stats_inc_proxied(she_server_t *srv);
+void she_stats_inc_reload(she_server_t *srv, time_t reload_ts);
+void she_stats_inc_rate_block(she_server_t *srv);
+void she_stats_inc_host_rejection(she_server_t *srv);
+void she_stats_inc_ws_handshake(she_server_t *srv);
+void she_stats_dec_ws_session(she_server_t *srv);
+void she_stats_inc_ws_rx(she_server_t *srv);
+void she_stats_inc_ws_tx(she_server_t *srv);
+void she_stats_snapshot(const she_server_t *srv, she_server_stats_t *out);
 
 /* Compatibility macros */
 #define server_init she_server_init

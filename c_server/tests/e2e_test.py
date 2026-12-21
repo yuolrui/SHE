@@ -8,14 +8,18 @@ all child processes and temporary artifacts deterministically.
 import argparse
 import base64
 import concurrent.futures
+import hashlib
+import http.server
 import json
 import os
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -141,6 +145,9 @@ def write_test_conf(tmp_dir: str, port: int, extra_lines: list[str], bind_ip: st
         "ssl.tls-port",
         "ssl.cert",
         "ssl.key",
+        "proxy.enable",
+        "proxy.path",
+        "proxy.backend",
         "security.rate-limit-rate",
         "security.rate-limit-burst",
     )
@@ -564,6 +571,25 @@ def test_ipv6_dual_stack(tmp_dir: str) -> None:
     print("  [PASS] IPv6 (::1) HTTP & native OpenSSL TLS dual-stack serving")
 
 
+def find_child_pids(parent_pid: int) -> list[int]:
+    children: list[int] = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="ascii", errors="replace") as sf:
+                raw = sf.read()
+            rparen = raw.rfind(")")
+            if rparen != -1:
+                fields = raw[rparen + 2 :].split()
+                if len(fields) >= 2 and int(fields[1]) == parent_pid:
+                    children.append(pid)
+        except OSError:
+            continue
+    return sorted(children)
+
+
 def test_multi_worker_reuseport(tmp_dir: str) -> None:
     mw_port = pick_free_port()
     conf = write_test_conf(tmp_dir, mw_port, [])
@@ -571,8 +597,9 @@ def test_multi_worker_reuseport(tmp_dir: str) -> None:
     before_size = os.path.getsize(access_log) if os.path.exists(access_log) else 0
 
     env = os.environ.copy()
-    env.pop("SHE_AUTH_USER", None)
-    env.pop("SHE_AUTH_PASS", None)
+    env["SHE_AUTH_USER"] = TEST_USER
+    env["SHE_AUTH_PASS"] = TEST_PASS
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
     proc = subprocess.Popen(
         [SHE_BIN, "-c", conf, "-p", str(mw_port), "-w", "3"],
         cwd=C_SERVER_DIR,
@@ -593,20 +620,57 @@ def test_multi_worker_reuseport(tmp_dir: str) -> None:
             return code
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            codes = list(pool.map(hit, range(12)))
+            codes = list(pool.map(hit, range(15)))
         assert all(c == 200 for c in codes), f"expected all 200 across SO_REUSEPORT workers, got {codes}"
 
-        # SIGHUP forwarded by master -> workers remain healthy
+        # Verify mmap shared-memory cluster telemetry aggregates across all 3 workers
+        c_met, _, met_body = raw_http_request(
+            mw_port,
+            f"GET /metrics-json HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_met, 200, "multi-worker /metrics-json returns 200")
+        met = json.loads(met_body.decode("utf-8"))
+        assert_eq(met["shared_memory_cluster"], True, "shared_memory_cluster enabled for multi-worker pool")
+        assert_eq(met["workers_active"], 3, "workers_active reports 3")
+        assert met["requests_total"] >= 16, f"expected >= 16 cluster requests_total, got {met['requests_total']}"
+
+        # Kill one child worker abruptly with SIGKILL and verify supervisor auto-respawns it
+        children_before = find_child_pids(proc.pid)
+        assert len(children_before) == 3, f"expected 3 worker children before kill, got {children_before}"
+        victim = children_before[0]
+        os.kill(victim, signal.SIGKILL)
+
+        deadline = time.time() + 3.0
+        children_after: list[int] = []
+        while time.time() < deadline:
+            children_after = find_child_pids(proc.pid)
+            if len(children_after) == 3 and victim not in children_after:
+                break
+            time.sleep(0.05)
+        assert proc.poll() is None, "master supervisor stayed alive after child SIGKILL"
+        assert len(children_after) == 3 and victim not in children_after, (
+            f"expected respawned 3 workers replacing pid {victim}, got {children_after}"
+        )
+
+        # SIGHUP forwarded by master -> all workers (including respawned one) stay healthy
         proc.send_signal(signal.SIGHUP)
         time.sleep(0.15)
-        assert_eq(hit(99), 200, "multi-worker request succeeds after master SIGHUP forward")
+        assert_eq(hit(99), 200, "multi-worker request succeeds after respawn + SIGHUP")
+
+        c_met2, _, met_body2 = raw_http_request(
+            mw_port,
+            f"GET /metrics-json HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_met2, 200, "post-respawn /metrics-json returns 200")
+        met2 = json.loads(met_body2.decode("utf-8"))
+        assert met2["worker_restarts_total"] >= 1, f"expected worker_restarts_total >= 1, got {met2}"
 
         # Verify atomic O_APPEND CLF access log lines (no interleaved lines across workers)
         if os.path.exists(access_log):
             with open(access_log, "r", encoding="utf-8", errors="replace") as lf:
                 lf.seek(before_size)
                 new_lines = [ln for ln in lf.read().splitlines() if "mw_probe=" in ln]
-            assert len(new_lines) >= 12, f"expected >=12 mw_probe access log lines, got {len(new_lines)}"
+            assert len(new_lines) >= 15, f"expected >=15 mw_probe access log lines, got {len(new_lines)}"
             for ln in new_lines:
                 assert ln.startswith("127.0.0.1 - - ["), f"corrupted CLF line: {ln!r}"
                 assert '"GET /index.html?mw_probe=' in ln, f"interleaved CLF line: {ln!r}"
@@ -615,11 +679,331 @@ def test_multi_worker_reuseport(tmp_dir: str) -> None:
         stdout_txt, stderr_txt = proc.communicate(timeout=4)
         assert_eq(proc.returncode, 0, f"multi-worker master exited cleanly (stderr={stderr_txt!r})")
         assert "launched 3 SO_REUSEPORT workers" in stdout_txt, "master launched 3 SO_REUSEPORT workers"
-        assert stdout_txt.count("SO_REUSEPORT listener ready.") == 3, "all 3 workers initialized listeners"
-        assert stdout_txt.count("Drained cleanly") == 3, "all 3 workers drained cleanly on SIGTERM"
+        assert "[SUPERVISOR] Worker #" in stdout_txt and "respawning replacement" in stdout_txt, "supervisor respawn logged"
+        assert stdout_txt.count("SO_REUSEPORT listener ready.") == 4, "3 initial + 1 respawned workers initialized listeners"
+        assert stdout_txt.count("Drained cleanly") == 3, "all 3 surviving workers drained cleanly on SIGTERM"
     finally:
         stop_proc(proc)
-    print("  [PASS] Multi-worker SO_REUSEPORT pool (3 workers), SIGHUP reload & atomic CLF access log")
+    print("  [PASS] Multi-worker SO_REUSEPORT pool, mmap shared metrics, SIGKILL auto-respawn & atomic CLF logs")
+
+
+def test_reverse_proxy_forwarding(tmp_dir: str) -> None:
+    captured_requests: list[dict] = []
+
+    class UpstreamHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/slow"):
+                time.sleep(2.5)
+                body = b'{"slow":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+                return
+
+            captured_requests.append(
+                {
+                    "method": "GET",
+                    "path": self.path,
+                    "xff": self.headers.get("X-Forwarded-For", ""),
+                    "xfh": self.headers.get("X-Forwarded-Host", ""),
+                    "xfp": self.headers.get("X-Forwarded-Proto", ""),
+                    "auth": self.headers.get("Authorization", ""),
+                }
+            )
+            body = json.dumps({"proxied": True, "upstreamPath": self.path}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            cl = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(cl)
+            captured_requests.append(
+                {
+                    "method": "POST",
+                    "path": self.path,
+                    "body": raw_body.decode("utf-8", errors="replace"),
+                }
+            )
+            resp = json.dumps({"echo": raw_body.decode("utf-8", errors="replace"), "path": self.path}).encode("utf-8")
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+    upstream_port = upstream.server_address[1]
+    t = threading.Thread(target=upstream.serve_forever, daemon=True)
+    t.start()
+
+    proxy_http_port = pick_free_port()
+    dead_port = pick_free_port()
+    conf = write_test_conf(
+        tmp_dir,
+        proxy_http_port,
+        [
+            "proxy.enable = 1",
+            'proxy.path = "/proxy"',
+            f'proxy.backend = "127.0.0.1:{upstream_port}"',
+        ],
+    )
+    proc = start_she(
+        conf,
+        proxy_http_port,
+        env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS},
+    )
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+
+    try:
+        # 1. Anonymous /proxy/* and /proxy-status fail closed with 401
+        c_anon, _, _ = raw_http_request(
+            proxy_http_port,
+            b"GET /proxy/hello?a=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_anon, 401, "anonymous /proxy/hello rejected with 401")
+
+        # 2. Real GET forwarding + X-Forwarded-* headers + Authorization NOT leaked to upstream
+        c_get, hdrs_get, body_get = raw_http_request(
+            proxy_http_port,
+            f"GET /proxy/items?page=2 HTTP/1.1\r\nHost: 127.0.0.1:{proxy_http_port}\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode(
+                "ascii"
+            ),
+        )
+        assert_eq(c_get, 200, "GET /proxy/items?page=2 forwarded and returned 200")
+        assert hdrs_get.get("x-proxy-backend") == f"127.0.0.1:{upstream_port}", "X-Proxy-Backend header set"
+        j_get = json.loads(body_get.decode("utf-8"))
+        assert_eq(j_get["upstreamPath"], "/items?page=2", "proxy stripped /proxy prefix and kept query")
+        assert_eq(captured_requests[-1]["xff"], "127.0.0.1", "X-Forwarded-For propagated")
+        assert_eq(captured_requests[-1]["xfp"], "http", "X-Forwarded-Proto propagated")
+        assert_eq(captured_requests[-1]["auth"], "", "SHE Basic Auth header stripped before upstream")
+
+        # 3. Real POST forwarding with multi-packet body + Keep-Alive second request on same socket
+        post_payload = b'{"hello":"she_proxy_body"}'
+        with socket.create_connection(("127.0.0.1", proxy_http_port), timeout=5) as ka_sock:
+            ka_sock.sendall(
+                f"POST /proxy/submit HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {len(post_payload)}\r\n\r\n".encode(
+                    "ascii"
+                )
+            )
+            time.sleep(0.05)
+            ka_sock.sendall(post_payload)
+            c_post, _, body_post = read_http_response(ka_sock)
+            assert_eq(c_post, 201, "POST /proxy/submit forwarded upstream 201 status")
+            j_post = json.loads(body_post.decode("utf-8"))
+            assert_eq(j_post["echo"], post_payload.decode("utf-8"), "POST body forwarded byte-for-byte")
+
+            # Reuse same Keep-Alive socket to query /proxy-status?json=1
+            ka_sock.sendall(
+                f"GET /proxy-status?json=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode(
+                    "ascii"
+                )
+            )
+            c_st, _, body_st = read_http_response(ka_sock)
+            assert_eq(c_st, 200, "Keep-Alive /proxy-status?json=1 returns 200")
+            j_st = json.loads(body_st.decode("utf-8"))
+            assert_eq(j_st["mode"], "nonblocking-epoll-reverse-proxy", "proxy-status reports real mode")
+            assert j_st["total_proxied_requests"] >= 2, "proxy-status tracked proxied requests"
+
+        # 4. Slow upstream (> read-timeout=2s) returns 504 Gateway Timeout
+        c_504, _, _ = raw_http_request(
+            proxy_http_port,
+            f"GET /proxy/slow HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode(
+                "ascii"
+            ),
+            timeout=6.0,
+        )
+        assert_eq(c_504, 504, "stalled upstream triggers 504 Gateway Timeout")
+
+        # 5. Unreachable backend returns 502 Bad Gateway
+        bad_port = pick_free_port()
+        bad_conf = write_test_conf(
+            tmp_dir,
+            bad_port,
+            [
+                "proxy.enable = 1",
+                'proxy.path = "/proxy"',
+                f'proxy.backend = "127.0.0.1:{dead_port}"',
+            ],
+        )
+        bad_proc = start_she(
+            bad_conf,
+            bad_port,
+            env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS},
+        )
+        try:
+            c_502, _, _ = raw_http_request(
+                bad_port,
+                f"GET /proxy/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode(
+                    "ascii"
+                ),
+            )
+            assert_eq(c_502, 502, "unreachable backend returns 502 Bad Gateway")
+        finally:
+            stop_proc(bad_proc)
+    finally:
+        stop_proc(proc)
+        upstream.shutdown()
+        upstream.server_close()
+
+    print("  [PASS] Real non-blocking reverse proxy (GET/POST body, Keep-Alive, 502 Bad Gateway, 504 Timeout)")
+
+
+def ws_encode_client_frame(opcode: int, payload: bytes, mask_key: bytes = b"\x37\xfa\x21\x3d", fin: int = 1) -> bytes:
+    b0 = ((fin & 1) << 7) | (opcode & 0x0F)
+    plen = len(payload)
+    if plen <= 125:
+        hdr = bytes([b0, 0x80 | plen])
+    elif plen <= 65535:
+        hdr = bytes([b0, 0x80 | 126]) + struct.pack("!H", plen)
+    else:
+        hdr = bytes([b0, 0x80 | 127]) + struct.pack("!Q", plen)
+    masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    return hdr + mask_key + masked
+
+
+def ws_recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise AssertionError(f"Unexpected EOF reading {n} WS bytes (got {len(buf)})")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def ws_read_server_frame(sock: socket.socket) -> tuple[int, int, bytes]:
+    hdr = ws_recv_exact(sock, 2)
+    fin = (hdr[0] >> 7) & 1
+    opcode = hdr[0] & 0x0F
+    masked = (hdr[1] >> 7) & 1
+    assert_eq(masked, 0, "RFC 6455 server->client frame must be unmasked")
+    plen = hdr[1] & 0x7F
+    if plen == 126:
+        plen = struct.unpack("!H", ws_recv_exact(sock, 2))[0]
+    elif plen == 127:
+        plen = struct.unpack("!Q", ws_recv_exact(sock, 8))[0]
+    payload = ws_recv_exact(sock, plen) if plen > 0 else b""
+    return fin, opcode, payload
+
+
+def test_websocket_duplex(tmp_dir: str) -> None:
+    ws_http_port = pick_free_port()
+    ws_tls_port = pick_free_port()
+    cert_path, key_path = generate_self_signed_cert(tmp_dir)
+    conf = write_test_conf(
+        tmp_dir,
+        ws_http_port,
+        [
+            "ssl.enable = 1",
+            f"ssl.tls-port = {ws_tls_port}",
+            f'ssl.cert = "{cert_path}"',
+            f'ssl.key = "{key_path}"',
+        ],
+    )
+    proc = start_she(
+        conf,
+        ws_http_port,
+        tls_port=ws_tls_port,
+        env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS},
+    )
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+
+    def run_duplex_exchange(sock: socket.socket, host_hdr: str, test_slowloris_immunity: bool) -> None:
+        ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+        expected_accept = base64.b64encode(
+            hashlib.sha1(f"{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11".encode("ascii")).digest()
+        ).decode("ascii")
+        handshake = (
+            f"GET /ws HTTP/1.1\r\n"
+            f"Host: {host_hdr}\r\n"
+            f"Authorization: {auth_hdr}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(handshake)
+        code, hdrs, _ = read_http_response(sock)
+        assert_eq(code, 101, "WebSocket handshake returns 101 Switching Protocols")
+        assert_eq(hdrs.get("upgrade", "").lower(), "websocket", "Upgrade: websocket header present")
+        assert_eq(hdrs.get("sec-websocket-accept", ""), expected_accept, "Sec-WebSocket-Accept matches RFC 6455 SHA-1")
+
+        # 1. Text frame echo (0x1)
+        sock.sendall(ws_encode_client_frame(0x1, b"hello-she-ws"))
+        fin, op, payload = ws_read_server_frame(sock)
+        assert_eq((fin, op, payload), (1, 0x1, b"hello-she-ws"), "Text frame echoed verbatim")
+
+        # 2. Extended-126 binary frame echo (0x2, 300 bytes)
+        bin_data = bytes((i * 7) & 0xFF for i in range(300))
+        sock.sendall(ws_encode_client_frame(0x2, bin_data, mask_key=b"\x91\x42\x0f\xc8"))
+        fin, op, payload = ws_read_server_frame(sock)
+        assert_eq((fin, op, payload), (1, 0x2, bin_data), "300-byte Binary frame (126-bit length) echoed verbatim")
+
+        # 3. Ping (0x9) -> Pong (0xA)
+        sock.sendall(ws_encode_client_frame(0x9, b"hb-1"))
+        fin, op, payload = ws_read_server_frame(sock)
+        assert_eq((fin, op, payload), (1, 0xA, b"hb-1"), "Ping frame answered with Pong + matching payload")
+
+        # 4. Verify immunity against HTTP Slowloris read-timeout (2s) on upgraded WS stream
+        if test_slowloris_immunity:
+            time.sleep(2.2)
+            sock.sendall(ws_encode_client_frame(0x1, b"survived-read-timeout"))
+            fin, op, payload = ws_read_server_frame(sock)
+            assert_eq((fin, op, payload), (1, 0x1, b"survived-read-timeout"), "WS stays alive past HTTP read-timeout")
+
+        # 5. Close (0x8, status 1000) -> Server Close ack + clean EOF
+        sock.sendall(ws_encode_client_frame(0x8, struct.pack("!H", 1000)))
+        fin, op, payload = ws_read_server_frame(sock)
+        assert_eq((fin, op, payload), (1, 0x8, struct.pack("!H", 1000)), "Close 1000 echoed back")
+        eof = sock.recv(64)
+        assert_eq(eof, b"", "WebSocket socket closed cleanly after Close handshake")
+
+    try:
+        # Anonymous WebSocket upgrade must fail closed with 401
+        c_anon, _, _ = raw_http_request(
+            ws_http_port,
+            b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_anon, 401, "anonymous WebSocket upgrade rejected with 401")
+
+        # Plaintext ws:// full-duplex exchange + Slowloris timeout immunity check
+        with socket.create_connection(("127.0.0.1", ws_http_port), timeout=6) as ws_sock:
+            run_duplex_exchange(ws_sock, f"127.0.0.1:{ws_http_port}", test_slowloris_immunity=True)
+
+        # Native OpenSSL wss:// full-duplex exchange
+        ctx = ssl.create_default_context(cafile=cert_path)
+        ctx.set_alpn_protocols(["http/1.1"])
+        with socket.create_connection(("127.0.0.1", ws_tls_port), timeout=6) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as wss_sock:
+                run_duplex_exchange(wss_sock, f"127.0.0.1:{ws_tls_port}", test_slowloris_immunity=False)
+
+        # Verify /ws?json=1 reports full-duplex stats accurately
+        c_st, _, st_body = raw_http_request(
+            ws_http_port,
+            f"GET /ws?json=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_st, 200, "GET /ws?json=1 returns 200")
+        ws_st = json.loads(st_body.decode("utf-8"))
+        assert_eq(ws_st["mode"], "full-duplex-rfc6455", "ws-status reports full-duplex-rfc6455")
+        assert_eq(ws_st["active_sessions"], 0, "all WebSocket sessions cleaned up")
+        assert ws_st["handshakes_total"] >= 2, f"expected >=2 handshakes, got {ws_st}"
+        assert ws_st["frames_rx"] >= 9 and ws_st["frames_tx"] >= 9, f"expected >=9 RX/TX frames, got {ws_st}"
+    finally:
+        stop_proc(proc)
+    print("  [PASS] Full-duplex RFC 6455 WebSocket over ws:// & wss:// (Text, Binary-126, Ping/Pong, Close, timeout immunity)")
 
 
 def main() -> int:
@@ -637,6 +1021,8 @@ def main() -> int:
         test_tls_auth_vhost_and_protocol(tmp_dir)
         test_ipv6_dual_stack(tmp_dir)
         test_multi_worker_reuseport(tmp_dir)
+        test_reverse_proxy_forwarding(tmp_dir)
+        test_websocket_duplex(tmp_dir)
         if args.studio_url:
             test_studio_control_plane(args.studio_url.rstrip("/"))
 

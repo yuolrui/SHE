@@ -85,6 +85,9 @@ static she_handler_t mod_deflate_subrequest_start(she_server_t *srv, she_connect
         gmtime_r(&now, &tm);
         strftime(date_buf, sizeof(date_buf), "%a, %d %b %Y %H:%M:%S GMT", &tm);
         
+        she_server_stats_t snap;
+        she_stats_snapshot(srv, &snap);
+
         char body[1024];
         int body_len = snprintf(body, sizeof(body),
             "{\n"
@@ -99,8 +102,8 @@ static she_handler_t mod_deflate_subrequest_start(she_server_t *srv, she_connect
             "}\n",
             zlibVersion(),
             srv->config.deflate_min_size > 0 ? srv->config.deflate_min_size : 128,
-            (unsigned long long)srv->stats.requests_compressed,
-            (unsigned long long)srv->stats.bytes_compressed_saved);
+            (unsigned long long)snap.requests_compressed,
+            (unsigned long long)snap.bytes_compressed_saved);
             
         she_buffer_append_printf(con->response_headers,
             "HTTP/1.1 200 OK\r\n"

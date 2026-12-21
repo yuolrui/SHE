@@ -195,7 +195,7 @@ static int is_protected_module_or_status_endpoint(const char *uri) {
 
 void mod_auth_send_401(she_server_t *srv, she_connection_t *con) {
     con->http_status = 401;
-    srv->stats.status_401++;
+    she_stats_inc_status(srv, 401);
     
     she_buffer_reset(con->response_headers);
     she_chunkqueue_reset(con->write_queue);

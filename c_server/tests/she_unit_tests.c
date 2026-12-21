@@ -17,6 +17,7 @@
 #include "modules/mod_cloud_mesh.h"
 #include "modules/mod_tc_flower.h"
 #include "modules/mod_ssl.h"
+#include "modules/mod_websocket.h"
 #include "modules/mod_nanocore.h"
 #include "modules/mod_neural_routing.h"
 #include "modules/mod_waveguide.h"
@@ -751,6 +752,89 @@ static void test_ipv6_addressing_and_host_validation(void) {
     she_connection_free(cm);
 }
 
+static void collect_chunkqueue_bytes(const she_chunkqueue_t *cq, char *out, size_t max, size_t *out_len) {
+    size_t total = 0;
+    for (const she_chunk_t *c = cq ? cq->first : NULL; c != NULL; c = c->next) {
+        if (c->type == SHE_CHUNK_TYPE_MEM && c->mem) {
+            size_t clen = she_buffer_len(c->mem);
+            if (total + clen <= max) {
+                memcpy(out + total, she_buffer_cstr(c->mem), clen);
+                total += clen;
+            }
+        }
+    }
+    *out_len = total;
+}
+
+static void test_websocket_rfc6455_and_shared_stats(void) {
+    /* 1. Canonical RFC 6455 Section 4.2.2 test vector */
+    char accept[64] = {0};
+    SHE_TEST_ASSERT(she_websocket_compute_accept("dGhlIHNhbXBsZSBub25jZQ==", accept, sizeof(accept)) == 0 &&
+                    strcmp(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 0,
+                    "RFC 6455 Sec-WebSocket-Accept vector matches canonical hash");
+
+    she_server_t *srv = (she_server_t *)calloc(1, sizeof(she_server_t));
+    SHE_TEST_ASSERT(srv != NULL, "allocate server for WebSocket & shared stats unit test");
+    srv->config.workers = 2;
+
+    she_shared_stats_t sh;
+    memset(&sh, 0, sizeof(sh));
+    g_she_shared_stats = &sh;
+    g_she_worker_slot = 1;
+
+    /* 2. Masked client text frame ('Hi') -> unmasked server text echo */
+    she_connection_t *con = she_connection_init(-1, NULL);
+    con->is_websocket = 1;
+    con->keep_alive = 1;
+    const uint8_t masked_hi[] = {0x81, 0x82, 0x12, 0x34, 0x56, 0x78, (uint8_t)('H' ^ 0x12), (uint8_t)('i' ^ 0x34)};
+    she_buffer_append_string_len(con->read_buf, (const char *)masked_hi, sizeof(masked_hi));
+    SHE_TEST_ASSERT(she_websocket_process_buffer(srv, con) == 1, "masked text frame decoded and echo queued");
+    SHE_TEST_ASSERT(she_buffer_is_empty(con->read_buf) == 1, "consumed complete text frame from read_buf");
+    char out_buf[64] = {0};
+    size_t out_len = 0;
+    collect_chunkqueue_bytes(con->write_queue, out_buf, sizeof(out_buf), &out_len);
+    SHE_TEST_ASSERT(out_len == 4 && (uint8_t)out_buf[0] == 0x81 && (uint8_t)out_buf[1] == 0x02 &&
+                    memcmp(out_buf + 2, "Hi", 2) == 0,
+                    "server outputs unmasked RFC 6455 text echo frame");
+
+    /* 3. Masked Ping ('ok') -> unmasked Pong ('ok') */
+    she_chunkqueue_reset(con->write_queue);
+    const uint8_t masked_ping[] = {0x89, 0x82, 0xAA, 0xBB, 0xCC, 0xDD, (uint8_t)('o' ^ 0xAA), (uint8_t)('k' ^ 0xBB)};
+    she_buffer_append_string_len(con->read_buf, (const char *)masked_ping, sizeof(masked_ping));
+    SHE_TEST_ASSERT(she_websocket_process_buffer(srv, con) == 1, "masked Ping generates Pong");
+    collect_chunkqueue_bytes(con->write_queue, out_buf, sizeof(out_buf), &out_len);
+    SHE_TEST_ASSERT(out_len == 4 && (uint8_t)out_buf[0] == 0x8A && (uint8_t)out_buf[1] == 0x02 &&
+                    memcmp(out_buf + 2, "ok", 2) == 0,
+                    "server outputs RFC 6455 Pong frame with matching payload");
+
+    /* 4. Unmasked client frame rejected per RFC 6455 section 5.1 with 1002 Close */
+    she_chunkqueue_reset(con->write_queue);
+    const uint8_t unmasked_bad[] = {0x81, 0x02, 'n', 'o'};
+    she_buffer_append_string_len(con->read_buf, (const char *)unmasked_bad, sizeof(unmasked_bad));
+    SHE_TEST_ASSERT(she_websocket_process_buffer(srv, con) == -1 && con->keep_alive == 0,
+                    "unmasked client frame rejected with rc=-1 and keep_alive=0");
+    collect_chunkqueue_bytes(con->write_queue, out_buf, sizeof(out_buf), &out_len);
+    SHE_TEST_ASSERT(out_len == 4 && (uint8_t)out_buf[0] == 0x88 && (uint8_t)out_buf[1] == 0x02 &&
+                    (uint8_t)out_buf[2] == 0x03 && (uint8_t)out_buf[3] == 0xEA,
+                    "unmasked client frame queues RFC 6455 Close 1002");
+
+    /* 5. Shared-memory atomic snapshot check */
+    she_stats_inc_ws_handshake(srv);
+    she_server_stats_t snap;
+    she_stats_snapshot(srv, &snap);
+    SHE_TEST_ASSERT(snap.ws_frames_rx >= 2 && snap.ws_frames_tx >= 3 && snap.ws_handshakes == 1 && snap.ws_active_sessions == 1,
+                    "shared-memory atomic telemetry snapshot aggregates WS counters");
+
+    she_websocket_on_close(srv, con);
+    she_stats_snapshot(srv, &snap);
+    SHE_TEST_ASSERT(snap.ws_active_sessions == 0, "she_websocket_on_close decrements active WS sessions");
+
+    g_she_shared_stats = NULL;
+    g_she_worker_slot = 0;
+    she_connection_free(con);
+    free(srv);
+}
+
 int main(void) {
     printf("Running SHE C11 Formal Verification & Unit Test Suite...\n");
     test_buffer_subsystem();
@@ -760,6 +844,7 @@ int main(void) {
     test_auth_and_vhost_hardening();
     test_ssl_configuration_validation();
     test_ipv6_addressing_and_host_validation();
+    test_websocket_rfc6455_and_shared_stats();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }

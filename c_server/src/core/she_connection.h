@@ -61,6 +61,9 @@ typedef struct she_connection {
     
     /* Request buffers */
     she_buffer_t *read_buf;
+    she_buffer_t *request_body;
+    int headers_parsed;
+    off_t body_bytes_remaining;
     she_http_request_t request;
     
     /* Response state */
@@ -78,6 +81,13 @@ typedef struct she_connection {
     SSL *ssl;
     int is_tls;
     int tls_handshake_done;
+
+    /* Non-blocking reverse proxy context (owned by mod_proxy) */
+    void *proxy_ctx;
+
+    /* RFC 6455 WebSocket full-duplex upgrade state */
+    int is_websocket;
+    int ws_handshake_logged;
     
     /* Response metrics */
     off_t bytes_sent;

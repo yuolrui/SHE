@@ -121,8 +121,7 @@ static she_handler_t mod_rewrite_uri_clean(she_server_t *srv, she_connection_t *
             if (g_rules[i].status_code == 301 || g_rules[i].status_code == 302) {
                 int code = g_rules[i].status_code;
                 con->http_status = code;
-                if (code == 301) srv->stats.status_301++;
-                else srv->stats.status_302++;
+                she_stats_inc_status(srv, code);
                 
                 she_buffer_reset(con->response_headers);
                 she_chunkqueue_reset(con->write_queue);

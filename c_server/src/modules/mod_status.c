@@ -17,25 +17,28 @@ static she_handler_t mod_status_subrequest_start(she_server_t *srv, she_connecti
     if (!uri || strcmp(uri, "/server-status") != 0) {
         return SHE_HANDLER_GO_ON;
     }
-    
+
+    she_server_stats_t snap;
+    she_stats_snapshot(srv, &snap);
+
     time_t now = time(NULL);
-    double uptime = difftime(now, srv->stats.start_time);
-    if (uptime <= 0) uptime = 1;
-    
-    double rps = (double)srv->stats.total_requests / uptime;
+    double uptime = (snap.start_time > 0) ? difftime(now, snap.start_time) : 1.0;
+    if (uptime <= 0) uptime = 1.0;
+
+    double rps = (double)snap.total_requests / uptime;
     const char *query = she_buffer_cstr(con->request.uri_query);
     int is_json = (query && (strstr(query, "json") != NULL || strstr(query, "format=json") != NULL));
-    
-    she_buffer_t *body = she_buffer_init_size(2048);
-    
-    uint64_t rate_blocks = srv->security ? srv->security->total_rate_blocks : 0;
-    uint64_t host_blocks = srv->security ? srv->security->total_host_rejections : 0;
-    
+
+    she_buffer_t *body = she_buffer_init_size(4096);
+
     if (is_json) {
         she_buffer_append_printf(body,
             "{\n"
             "  \"server\": \"%s\",\n"
             "  \"engine\": \"SHE (Secure HTTP Engine)\",\n"
+            "  \"workers_active\": %u,\n"
+            "  \"worker_restarts\": %llu,\n"
+            "  \"shared_memory_metrics\": %s,\n"
             "  \"uptime_seconds\": %.0f,\n"
             "  \"total_connections\": %llu,\n"
             "  \"active_connections\": %u,\n"
@@ -48,6 +51,12 @@ static she_handler_t mod_status_subrequest_start(she_server_t *srv, she_connecti
             "    \"rate_limit_blocks\": %llu,\n"
             "    \"host_header_rejections\": %llu,\n"
             "    \"headers_injected\": %d\n"
+            "  },\n"
+            "  \"websocket\": {\n"
+            "    \"active_sessions\": %u,\n"
+            "    \"handshakes\": %llu,\n"
+            "    \"frames_rx\": %llu,\n"
+            "    \"frames_tx\": %llu\n"
             "  },\n"
             "  \"phase4\": {\n"
             "    \"deflate_active\": %d,\n"
@@ -73,35 +82,42 @@ static she_handler_t mod_status_subrequest_start(she_server_t *srv, she_connecti
             "  }\n"
             "}\n",
             srv->config.server_tag,
+            snap.active_workers,
+            (unsigned long long)snap.worker_restarts,
+            g_she_shared_stats ? "true" : "false",
             uptime,
-            (unsigned long long)srv->stats.total_connections,
-            srv->stats.active_connections,
-            (unsigned long long)srv->stats.total_requests,
+            (unsigned long long)snap.total_connections,
+            snap.active_connections,
+            (unsigned long long)snap.total_requests,
             rps,
-            (unsigned long long)srv->stats.bytes_read,
-            (unsigned long long)srv->stats.bytes_written,
+            (unsigned long long)snap.bytes_read,
+            (unsigned long long)snap.bytes_written,
             srv->security && srv->security->config.enable_rate_limit ? 1 : 0,
-            (unsigned long long)rate_blocks,
-            (unsigned long long)host_blocks,
+            (unsigned long long)snap.rate_blocks,
+            (unsigned long long)snap.host_rejections,
             srv->security && srv->security->config.enable_security_headers ? 1 : 0,
+            snap.ws_active_sessions,
+            (unsigned long long)snap.ws_handshakes,
+            (unsigned long long)snap.ws_frames_rx,
+            (unsigned long long)snap.ws_frames_tx,
             srv->config.deflate_enabled ? 1 : 0,
-            (unsigned long long)srv->stats.requests_compressed,
-            (unsigned long long)srv->stats.bytes_compressed_saved,
-            (unsigned long long)srv->stats.requests_proxied,
-            (unsigned long long)srv->stats.status_301,
-            (unsigned long long)srv->stats.status_302,
-            (unsigned long long)srv->stats.status_200,
-            (unsigned long long)srv->stats.status_206,
-            (unsigned long long)srv->stats.status_301,
-            (unsigned long long)srv->stats.status_302,
-            (unsigned long long)srv->stats.status_304,
-            (unsigned long long)srv->stats.status_400,
-            (unsigned long long)srv->stats.status_401,
-            (unsigned long long)srv->stats.status_403,
-            (unsigned long long)srv->stats.status_404,
-            (unsigned long long)srv->stats.status_405,
-            (unsigned long long)srv->stats.status_429,
-            (unsigned long long)srv->stats.status_500
+            (unsigned long long)snap.requests_compressed,
+            (unsigned long long)snap.bytes_compressed_saved,
+            (unsigned long long)snap.requests_proxied,
+            (unsigned long long)snap.status_301,
+            (unsigned long long)snap.status_302,
+            (unsigned long long)snap.status_200,
+            (unsigned long long)snap.status_206,
+            (unsigned long long)snap.status_301,
+            (unsigned long long)snap.status_302,
+            (unsigned long long)snap.status_304,
+            (unsigned long long)snap.status_400,
+            (unsigned long long)snap.status_401,
+            (unsigned long long)snap.status_403,
+            (unsigned long long)snap.status_404,
+            (unsigned long long)snap.status_405,
+            (unsigned long long)snap.status_429,
+            (unsigned long long)snap.status_500
         );
     } else {
         she_buffer_append_printf(body,
@@ -126,7 +142,7 @@ static she_handler_t mod_status_subrequest_start(she_server_t *srv, she_connecti
             "<body>\n"
             "  <div class=\"card\">\n"
             "    <h1>SHE Server Status (Secure HTTP Engine)</h1>\n"
-            "    <p>Server Version: <strong>%s</strong> · Model: Single-process epoll + 10-state FSM</p>\n"
+            "    <p>Server Version: <strong>%s</strong> · Workers: %u (%s, restarts: %llu)</p>\n"
             "    <div class=\"grid\">\n"
             "      <div class=\"item\"><div class=\"item-val\">%.0f s</div><div class=\"item-lbl\">Uptime</div></div>\n"
             "      <div class=\"item\"><div class=\"item-val\">%u</div><div class=\"item-lbl\">Active Connections</div></div>\n"
@@ -138,6 +154,7 @@ static she_handler_t mod_status_subrequest_start(she_server_t *srv, she_connecti
             "      <tr><th>Metric</th><th>Status</th></tr>\n"
             "      <tr><td>IP Rate Limiting Blocks (429)</td><td>%llu</td></tr>\n"
             "      <tr><td>Host Header Rejections</td><td>%llu</td></tr>\n"
+            "      <tr><td>WebSocket Sessions / Frames (RX/TX)</td><td>%u active (%llu / %llu)</td></tr>\n"
             "      <tr><td>Security Headers Injection</td><td>Active (nosniff, SAMEORIGIN, XSS-1)</td></tr>\n"
             "    </table>\n"
             "    <h3>HTTP Response Distribution</h3>\n"
@@ -158,33 +175,39 @@ static she_handler_t mod_status_subrequest_start(she_server_t *srv, she_connecti
             "</body>\n"
             "</html>\n",
             srv->config.server_tag,
+            snap.active_workers,
+            snap.active_workers > 1 ? "SO_REUSEPORT shared-mmap" : "single-process epoll",
+            (unsigned long long)snap.worker_restarts,
             uptime,
-            srv->stats.active_connections,
-            (unsigned long long)srv->stats.total_requests,
+            snap.active_connections,
+            (unsigned long long)snap.total_requests,
             rps,
-            (unsigned long long)rate_blocks,
-            (unsigned long long)host_blocks,
-            (unsigned long long)srv->stats.status_200,
-            (unsigned long long)srv->stats.status_206,
-            (unsigned long long)srv->stats.status_304,
-            (unsigned long long)srv->stats.status_400,
-            (unsigned long long)srv->stats.status_401,
-            (unsigned long long)srv->stats.status_403,
-            (unsigned long long)srv->stats.status_404,
-            (unsigned long long)srv->stats.status_429,
-            (unsigned long long)srv->stats.status_500
+            (unsigned long long)snap.rate_blocks,
+            (unsigned long long)snap.host_rejections,
+            snap.ws_active_sessions,
+            (unsigned long long)snap.ws_frames_rx,
+            (unsigned long long)snap.ws_frames_tx,
+            (unsigned long long)snap.status_200,
+            (unsigned long long)snap.status_206,
+            (unsigned long long)snap.status_304,
+            (unsigned long long)snap.status_400,
+            (unsigned long long)snap.status_401,
+            (unsigned long long)snap.status_403,
+            (unsigned long long)snap.status_404,
+            (unsigned long long)snap.status_429,
+            (unsigned long long)snap.status_500
         );
     }
-    
+
     con->http_status = 200;
-    srv->stats.status_200++;
-    
+    she_stats_inc_status(srv, 200);
+
     she_buffer_reset(con->response_headers);
     she_chunkqueue_reset(con->write_queue);
-    
+
     char date_buf[64];
     get_http_date(now, date_buf, sizeof(date_buf));
-    
+
     she_buffer_append_printf(con->response_headers,
         "HTTP/1.1 200 OK\r\n"
         "Date: %s\r\n"
@@ -198,12 +221,12 @@ static she_handler_t mod_status_subrequest_start(she_server_t *srv, she_connecti
         is_json ? "application/json; charset=utf-8" : "text/html; charset=utf-8",
         she_buffer_len(body),
         con->keep_alive ? "keep-alive" : "close");
-        
+
     she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
     if (con->request.method != SHE_HTTP_METHOD_HEAD) {
         she_chunkqueue_append_buffer(con->write_queue, body);
     }
-    
+
     she_buffer_free(body);
     con->state = SHE_CON_STATE_RESPONSE_START;
     return SHE_HANDLER_FINISHED;

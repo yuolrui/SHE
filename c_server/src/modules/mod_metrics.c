@@ -39,22 +39,14 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
             is_json = 1;
         }
 
-        uint64_t total_con = srv ? srv->stats.total_connections : 0;
-        uint64_t total_req = srv ? srv->stats.total_requests : 0;
-        uint32_t active_con = srv ? srv->stats.active_connections : 0;
-        uint64_t bytes_rx = srv ? srv->stats.bytes_read : 0;
-        uint64_t bytes_tx = srv ? srv->stats.bytes_written : 0;
-        uint64_t reloads = srv ? srv->stats.config_reloads : 0;
-        uint64_t rate_blocks = (srv && srv->security) ? srv->security->total_rate_blocks : 0;
-        uint64_t host_reject = (srv && srv->security) ? srv->security->total_host_rejections : 0;
-        uint64_t st_200 = srv ? srv->stats.status_200 : 0;
-        uint64_t st_401 = srv ? srv->stats.status_401 : 0;
-        uint64_t st_404 = srv ? srv->stats.status_404 : 0;
-        uint64_t st_429 = srv ? srv->stats.status_429 : 0;
-        size_t plugin_cnt = srv ? srv->plugins.count : 0;
-        long uptime = srv ? (long)(time(NULL) - srv->stats.start_time) : 0L;
+        she_server_stats_t snap;
+        she_stats_snapshot(srv, &snap);
 
-        char body[4096];
+        size_t plugin_cnt = srv ? srv->plugins.count : 0;
+        long uptime = (snap.start_time > 0) ? (long)(time(NULL) - snap.start_time) : 0L;
+        if (uptime < 0) uptime = 0;
+
+        char body[8192];
         int body_len = 0;
 
         if (is_json) {
@@ -62,12 +54,20 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 "{\n"
                 "  \"module\": \"mod_metrics\",\n"
                 "  \"format\": \"OpenMetrics/Prometheus\",\n"
+                "  \"shared_memory_cluster\": %s,\n"
+                "  \"workers_active\": %u,\n"
+                "  \"worker_restarts_total\": %" PRIu64 ",\n"
                 "  \"scrapes_total\": %" PRIu64 ",\n"
                 "  \"uptime_seconds\": %ld,\n"
                 "  \"plugins_loaded\": %zu,\n"
                 "  \"connections_total\": %" PRIu64 ",\n"
                 "  \"connections_active\": %u,\n"
                 "  \"requests_total\": %" PRIu64 ",\n"
+                "  \"proxy_requests_total\": %" PRIu64 ",\n"
+                "  \"websocket_handshakes_total\": %" PRIu64 ",\n"
+                "  \"websocket_active_sessions\": %u,\n"
+                "  \"websocket_frames_rx_total\": %" PRIu64 ",\n"
+                "  \"websocket_frames_tx_total\": %" PRIu64 ",\n"
                 "  \"bytes_read_total\": %" PRIu64 ",\n"
                 "  \"bytes_written_total\": %" PRIu64 ",\n"
                 "  \"config_reloads_total\": %" PRIu64 ",\n"
@@ -76,17 +76,32 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 "  \"http_status_200\": %" PRIu64 ",\n"
                 "  \"http_status_401\": %" PRIu64 ",\n"
                 "  \"http_status_404\": %" PRIu64 ",\n"
-                "  \"http_status_429\": %" PRIu64 "\n"
+                "  \"http_status_429\": %" PRIu64 ",\n"
+                "  \"http_status_500\": %" PRIu64 "\n"
                 "}\n",
-                g_metrics_scrapes, uptime, plugin_cnt, total_con, active_con,
-                total_req, bytes_rx, bytes_tx, reloads, rate_blocks, host_reject,
-                st_200, st_401, st_404, st_429
+                g_she_shared_stats ? "true" : "false",
+                snap.active_workers,
+                snap.worker_restarts,
+                g_metrics_scrapes, uptime, plugin_cnt,
+                snap.total_connections, snap.active_connections,
+                snap.total_requests, snap.requests_proxied,
+                snap.ws_handshakes, snap.ws_active_sessions,
+                snap.ws_frames_rx, snap.ws_frames_tx,
+                snap.bytes_read, snap.bytes_written,
+                snap.config_reloads, snap.rate_blocks, snap.host_rejections,
+                snap.status_200, snap.status_401, snap.status_404, snap.status_429, snap.status_500
             );
         } else {
             body_len = snprintf(body, sizeof(body),
                 "# HELP she_uptime_seconds Total uptime of the SHE C11 engine in seconds\n"
                 "# TYPE she_uptime_seconds gauge\n"
                 "she_uptime_seconds %ld\n"
+                "# HELP she_workers_active Number of active SO_REUSEPORT worker processes\n"
+                "# TYPE she_workers_active gauge\n"
+                "she_workers_active %u\n"
+                "# HELP she_worker_restarts_total Unexpected worker crashes respawned by supervisor\n"
+                "# TYPE she_worker_restarts_total counter\n"
+                "she_worker_restarts_total %" PRIu64 "\n"
                 "# HELP she_plugins_loaded Number of active registered SHE plugins\n"
                 "# TYPE she_plugins_loaded gauge\n"
                 "she_plugins_loaded %zu\n"
@@ -99,6 +114,21 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 "# HELP she_requests_total Cumulative HTTP requests processed\n"
                 "# TYPE she_requests_total counter\n"
                 "she_requests_total %" PRIu64 "\n"
+                "# HELP she_proxy_requests_total Cumulative reverse proxy requests forwarded\n"
+                "# TYPE she_proxy_requests_total counter\n"
+                "she_proxy_requests_total %" PRIu64 "\n"
+                "# HELP she_websocket_handshakes_total Cumulative RFC 6455 WebSocket upgrades\n"
+                "# TYPE she_websocket_handshakes_total counter\n"
+                "she_websocket_handshakes_total %" PRIu64 "\n"
+                "# HELP she_websocket_active_sessions Current open WebSocket streams\n"
+                "# TYPE she_websocket_active_sessions gauge\n"
+                "she_websocket_active_sessions %u\n"
+                "# HELP she_websocket_frames_rx_total Cumulative inbound WebSocket frames decoded\n"
+                "# TYPE she_websocket_frames_rx_total counter\n"
+                "she_websocket_frames_rx_total %" PRIu64 "\n"
+                "# HELP she_websocket_frames_tx_total Cumulative outbound WebSocket frames transmitted\n"
+                "# TYPE she_websocket_frames_tx_total counter\n"
+                "she_websocket_frames_tx_total %" PRIu64 "\n"
                 "# HELP she_bytes_read_total Total bytes read from sockets\n"
                 "# TYPE she_bytes_read_total counter\n"
                 "she_bytes_read_total %" PRIu64 "\n"
@@ -117,16 +147,24 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 "she_http_responses_total{code=\"401\"} %" PRIu64 "\n"
                 "she_http_responses_total{code=\"404\"} %" PRIu64 "\n"
                 "she_http_responses_total{code=\"429\"} %" PRIu64 "\n"
+                "she_http_responses_total{code=\"500\"} %" PRIu64 "\n"
                 "# HELP she_metrics_scrapes_total Total Prometheus /metrics scrapes served\n"
                 "# TYPE she_metrics_scrapes_total counter\n"
                 "she_metrics_scrapes_total %" PRIu64 "\n",
-                uptime, plugin_cnt, total_con, active_con, total_req,
-                bytes_rx, bytes_tx, reloads, rate_blocks,
-                st_200, st_401, st_404, st_429, g_metrics_scrapes
+                uptime, snap.active_workers, snap.worker_restarts, plugin_cnt,
+                snap.total_connections, snap.active_connections,
+                snap.total_requests, snap.requests_proxied,
+                snap.ws_handshakes, snap.ws_active_sessions,
+                snap.ws_frames_rx, snap.ws_frames_tx,
+                snap.bytes_read, snap.bytes_written,
+                snap.config_reloads, snap.rate_blocks,
+                snap.status_200, snap.status_401, snap.status_404, snap.status_429, snap.status_500,
+                g_metrics_scrapes
             );
         }
 
         con->http_status = 200;
+        she_stats_inc_status(srv, 200);
         she_buffer_reset(con->response_headers);
         she_chunkqueue_reset(con->write_queue);
         she_buffer_append_string(con->response_headers, "HTTP/1.1 200 OK\r\n");
@@ -153,7 +191,7 @@ she_plugin_t *mod_metrics_plugin_init(void) {
 
     p->version = 1;
     p->name = "mod_metrics";
-    p->description = "Real-Time Prometheus OpenMetrics (/metrics) Exporter & Telemetry Snapshot";
+    p->description = "Real-Time Prometheus OpenMetrics (/metrics) Exporter & Cluster Telemetry Snapshot";
     p->init = she_metrics_init;
     p->cleanup = she_metrics_cleanup;
     p->handle_subrequest_start = she_metrics_handle_subrequest_start;

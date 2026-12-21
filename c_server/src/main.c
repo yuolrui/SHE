@@ -1,5 +1,6 @@
 #include "core/she_server.h"
 #include "core/she_config.h"
+#include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -11,7 +12,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define SHE_MAX_WORKERS 32
+#define SHE_MAX_WORKER_RESPAWNS 16
 
 static volatile sig_atomic_t g_shutdown = 0;
 static volatile sig_atomic_t g_reload = 0;
@@ -44,6 +45,7 @@ static void print_usage(const char *prog) {
 }
 
 static int run_worker_instance(const she_server_config_t *config, int worker_idx) {
+    g_she_worker_slot = (worker_idx >= 0 && worker_idx < SHE_MAX_WORKERS) ? worker_idx : 0;
     she_server_t *srv = she_server_init(config);
     if (!srv) {
         fprintf(stderr, "Failed to initialize SHE server%s\n",
@@ -54,6 +56,10 @@ static int run_worker_instance(const she_server_config_t *config, int worker_idx
     if (she_server_start(srv) != 0) {
         she_server_free(srv);
         return 1;
+    }
+
+    if (g_she_shared_stats && worker_idx >= 0 && worker_idx < SHE_MAX_WORKERS) {
+        atomic_store_explicit(&g_she_shared_stats->worker_ready[worker_idx], 1U, memory_order_release);
     }
 
     if (worker_idx < 0) {
@@ -240,6 +246,18 @@ int main(int argc, char *argv[]) {
         return run_worker_instance(&config, -1);
     }
 
+    g_she_shared_stats = (she_shared_stats_t *)mmap(
+        NULL, sizeof(she_shared_stats_t),
+        PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (g_she_shared_stats == MAP_FAILED) {
+        fprintf(stderr, "[WARN] Shared-memory metrics mmap failed (%s); using per-worker counters.\n", strerror(errno));
+        g_she_shared_stats = NULL;
+    } else {
+        memset(g_she_shared_stats, 0, sizeof(*g_she_shared_stats));
+        atomic_store_explicit(&g_she_shared_stats->start_time, time(NULL), memory_order_relaxed);
+        atomic_store_explicit(&g_she_shared_stats->active_workers, (uint32_t)config.workers, memory_order_relaxed);
+    }
+
     pid_t worker_pids[SHE_MAX_WORKERS];
     int alive_workers = 0;
     for (int i = 0; i < SHE_MAX_WORKERS; i++) {
@@ -272,6 +290,7 @@ int main(int argc, char *argv[]) {
 
     int sent_shutdown = 0;
     int worker_failed = 0;
+    int respawn_count = 0;
     while (alive_workers > 0) {
         if (g_reload) {
             g_reload = 0;
@@ -300,17 +319,57 @@ int main(int argc, char *argv[]) {
             }
             break;
         }
+
+        int dead_slot = -1;
         for (int i = 0; i < config.workers; i++) {
             if (worker_pids[i] == exited) {
                 worker_pids[i] = -1;
                 alive_workers--;
+                dead_slot = i;
                 break;
             }
         }
-        if (!sent_shutdown && WIFEXITED(status) && WEXITSTATUS(status) != 0) {
-            worker_failed = 1;
-            g_shutdown = 1;
+
+        uint32_t was_ready = 0U;
+        if (dead_slot >= 0 && g_she_shared_stats) {
+            was_ready = atomic_exchange_explicit(&g_she_shared_stats->worker_ready[dead_slot], 0U, memory_order_acq_rel);
+            atomic_store_explicit(&g_she_shared_stats->worker_active_connections[dead_slot], 0U, memory_order_relaxed);
+            atomic_store_explicit(&g_she_shared_stats->worker_ws_sessions[dead_slot], 0U, memory_order_relaxed);
         }
+
+        if (dead_slot >= 0 && !g_shutdown && !sent_shutdown) {
+            if (was_ready && respawn_count < SHE_MAX_WORKER_RESPAWNS) {
+                respawn_count++;
+                if (g_she_shared_stats) {
+                    atomic_fetch_add_explicit(&g_she_shared_stats->worker_restarts, 1ULL, memory_order_relaxed);
+                }
+                printf("[SUPERVISOR] Worker #%d (pid=%d) terminated unexpectedly; respawning replacement (#%d)...\n",
+                       dead_slot + 1, (int)exited, respawn_count);
+                fflush(NULL);
+                pid_t new_pid = fork();
+                if (new_pid < 0) {
+                    fprintf(stderr, "[ERROR] Supervisor respawn fork failed: %s\n", strerror(errno));
+                    worker_failed = 1;
+                    g_shutdown = 1;
+                } else if (new_pid == 0) {
+                    g_shutdown = 0;
+                    g_reload = 0;
+                    int rc = run_worker_instance(&config, dead_slot);
+                    _exit(rc);
+                } else {
+                    worker_pids[dead_slot] = new_pid;
+                    alive_workers++;
+                }
+            } else {
+                worker_failed = 1;
+                g_shutdown = 1;
+            }
+        }
+    }
+
+    if (g_she_shared_stats) {
+        munmap(g_she_shared_stats, sizeof(she_shared_stats_t));
+        g_she_shared_stats = NULL;
     }
 
     printf("[DONE] All workers exited cleanly.\n");

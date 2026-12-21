@@ -4,6 +4,8 @@
 #include "net/she_net.h"
 #include "modules/she_plugin.h"
 #include "modules/mod_deflate.h"
+#include "modules/mod_proxy.h"
+#include "modules/mod_websocket.h"
 #include "security/she_security.h"
 #include <stdlib.h>
 #include <unistd.h>
@@ -15,6 +17,7 @@
 #include <arpa/inet.h>
 
 #define SHE_READ_CHUNK_SIZE 4096
+#define SHE_MAX_REQUEST_BODY_BYTES (4 * 1024 * 1024)
 
 she_connection_t *she_connection_init(int client_fd, const struct sockaddr_storage *client_addr) {
     she_connection_t *con = (she_connection_t *)malloc(sizeof(she_connection_t));
@@ -49,6 +52,9 @@ she_connection_t *she_connection_init(int client_fd, const struct sockaddr_stora
     con->state_timestamp = time(NULL);
     con->request_start_time = con->state_timestamp;
     con->read_buf = she_buffer_init_size(4096);
+    con->request_body = she_buffer_init_size(256);
+    con->headers_parsed = 0;
+    con->body_bytes_remaining = 0;
     she_http_request_init(&con->request);
     
     con->http_status = 0;
@@ -62,6 +68,9 @@ she_connection_t *she_connection_init(int client_fd, const struct sockaddr_stora
     con->ssl = NULL;
     con->is_tls = 0;
     con->tls_handshake_done = 0;
+    con->proxy_ctx = NULL;
+    con->is_websocket = 0;
+    con->ws_handshake_logged = 0;
     con->bytes_sent = 0;
     
     con->next = NULL;
@@ -73,6 +82,11 @@ she_connection_t *she_connection_init(int client_fd, const struct sockaddr_stora
 void she_connection_reset(she_connection_t *con) {
     if (!con) return;
     she_buffer_reset(con->read_buf);
+    if (con->request_body) she_buffer_reset(con->request_body);
+    con->headers_parsed = 0;
+    con->body_bytes_remaining = 0;
+    con->is_websocket = 0;
+    con->ws_handshake_logged = 0;
     she_http_request_reset(&con->request);
     con->http_status = 0;
     she_buffer_reset(con->response_headers);
@@ -82,6 +96,11 @@ void she_connection_reset(she_connection_t *con) {
 
 static void she_connection_prepare_next_request(she_connection_t *con) {
     if (!con) return;
+    if (con->request_body) she_buffer_reset(con->request_body);
+    con->headers_parsed = 0;
+    con->body_bytes_remaining = 0;
+    con->is_websocket = 0;
+    con->ws_handshake_logged = 0;
     she_http_request_reset(&con->request);
     con->http_status = 0;
     con->auth_verified = 0;
@@ -93,12 +112,16 @@ static void she_connection_prepare_next_request(she_connection_t *con) {
 
 void she_connection_free(she_connection_t *con) {
     if (!con) return;
+    if (con->proxy_ctx) {
+        she_proxy_cleanup_connection(NULL, con);
+    }
     if (con->ssl) {
         SSL_shutdown(con->ssl);
         SSL_free(con->ssl);
         con->ssl = NULL;
     }
     if (con->read_buf) she_buffer_free(con->read_buf);
+    if (con->request_body) she_buffer_free(con->request_body);
     she_http_request_free(&con->request);
     if (con->response_headers) she_buffer_free(con->response_headers);
     if (con->write_queue) she_chunkqueue_free(con->write_queue);
@@ -133,32 +156,22 @@ static const char *she_http_status_reason(int status) {
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 408: return "Request Timeout";
+        case 413: return "Payload Too Large";
         case 414: return "URI Too Long";
         case 416: return "Range Not Satisfiable";
         case 429: return "Too Many Requests";
         case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
         case 501: return "Not Implemented";
+        case 502: return "Bad Gateway";
+        case 504: return "Gateway Timeout";
         case 505: return "HTTP Version Not Supported";
         default:  return "Unknown";
     }
 }
 
 static void she_update_stats_status(she_server_t *srv, int status) {
-    if (!srv) return;
-    switch (status) {
-        case 200: srv->stats.status_200++; break;
-        case 206: srv->stats.status_206++; break;
-        case 304: srv->stats.status_304++; break;
-        case 400: srv->stats.status_400++; break;
-        case 401: srv->stats.status_401++; break;
-        case 403: srv->stats.status_403++; break;
-        case 404: srv->stats.status_404++; break;
-        case 405: srv->stats.status_405++; break;
-        case 429: srv->stats.status_429++; break;
-        case 500: srv->stats.status_500++; break;
-        default: break;
-    }
+    she_stats_inc_status(srv, status);
 }
 
 static void she_get_http_date(time_t t, char *buf, size_t max) {
@@ -272,53 +285,12 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
             
             case SHE_CON_STATE_READ: {
                 int want_write_on_read = 0;
-                if (she_buffer_is_empty(con->read_buf)) {
-                    char buf[SHE_READ_CHUNK_SIZE];
-                    ssize_t bytes = 0;
-                    if (con->ssl) {
-                        int r = SSL_read(con->ssl, buf, (int)sizeof(buf));
-                        if (r > 0) {
-                            bytes = r;
-                        } else {
-                            int err = SSL_get_error(con->ssl, r);
-                            if (err == SSL_ERROR_ZERO_RETURN) {
-                                bytes = 0;
-                            } else if (err == SSL_ERROR_WANT_READ) {
-                                bytes = -1;
-                                errno = EAGAIN;
-                            } else if (err == SSL_ERROR_WANT_WRITE) {
-                                bytes = -1;
-                                errno = EAGAIN;
-                                want_write_on_read = 1;
-                            } else {
-                                bytes = -1;
-                                errno = EIO;
-                            }
-                        }
-                    } else {
-                        bytes = recv(con->fd, buf, sizeof(buf), 0);
-                    }
-                    
-                    if (bytes < 0) {
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                            if (want_write_on_read) {
-                                she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                            }
-                            done = 1;
-                            break;
-                        }
-                        con->state = SHE_CON_STATE_ERROR;
-                        break;
-                    } else if (bytes == 0) {
-                        con->state = SHE_CON_STATE_CLOSE;
-                        break;
-                    }
-                    
-                    srv->stats.bytes_read += bytes;
-                    con->request_start_time = time(NULL);
-                    she_buffer_append_string_len(con->read_buf, buf, (size_t)bytes);
-                } else {
-                    /* Drain any additional available socket/TLS bytes without blocking if first parse incomplete */
+                int eof_on_read = 0;
+                int was_empty = she_buffer_is_empty(con->read_buf);
+                int need_socket_read = con->is_websocket || was_empty ||
+                                       !con->headers_parsed ||
+                                       (con->headers_parsed && (off_t)she_buffer_len(con->read_buf) < con->body_bytes_remaining);
+                if (need_socket_read) {
                     char buf[SHE_READ_CHUNK_SIZE];
                     ssize_t bytes = 0;
                     if (con->ssl) {
@@ -341,114 +313,232 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     } else {
                         bytes = recv(con->fd, buf, sizeof(buf), 0);
                     }
+
                     if (bytes > 0) {
-                        srv->stats.bytes_read += bytes;
+                        she_stats_add_bytes_read(srv, (uint64_t)bytes);
+                        if (was_empty && !con->headers_parsed) {
+                            con->request_start_time = time(NULL);
+                        }
                         she_buffer_append_string_len(con->read_buf, buf, (size_t)bytes);
                     } else if (bytes == 0) {
-                        con->keep_alive = 0;
-                    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                        con->state = SHE_CON_STATE_ERROR;
-                        break;
+                        if (con->is_websocket) {
+                            if (she_buffer_is_empty(con->read_buf)) {
+                                con->state = SHE_CON_STATE_CLOSE;
+                                break;
+                            }
+                            eof_on_read = 1;
+                            con->keep_alive = 0;
+                        } else {
+                            if (was_empty && !con->headers_parsed) {
+                                con->state = SHE_CON_STATE_CLOSE;
+                                break;
+                            }
+                            eof_on_read = 1;
+                            con->keep_alive = 0;
+                        }
+                    } else {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            if (con->is_websocket && she_buffer_is_empty(con->read_buf)) {
+                                she_fdevent_event_set(srv->ev, con->fd,
+                                                      want_write_on_read ? SHE_FDEVENT_OUT : SHE_FDEVENT_IN);
+                                done = 1;
+                                break;
+                            } else if (was_empty && (!con->headers_parsed || con->body_bytes_remaining > 0)) {
+                                she_fdevent_event_set(srv->ev, con->fd,
+                                                      want_write_on_read ? SHE_FDEVENT_OUT : SHE_FDEVENT_IN);
+                                done = 1;
+                                break;
+                            }
+                        } else {
+                            con->state = SHE_CON_STATE_ERROR;
+                            break;
+                        }
                     }
                 }
                 while (con->ssl && SSL_pending(con->ssl) > 0 && she_buffer_len(con->read_buf) < 65536) {
                     char extra[SHE_READ_CHUNK_SIZE];
                     int r = SSL_read(con->ssl, extra, (int)sizeof(extra));
                     if (r > 0) {
-                        srv->stats.bytes_read += r;
+                        she_stats_add_bytes_read(srv, (uint64_t)r);
                         she_buffer_append_string_len(con->read_buf, extra, (size_t)r);
                     } else {
                         break;
                     }
                 }
-                
-                size_t header_len = 0;
-                int parse_res = she_http_request_parse(&con->request, 
-                                                       she_buffer_cstr(con->read_buf), 
-                                                       she_buffer_len(con->read_buf), 
-                                                       &header_len);
-                if (parse_res == 1) {
-                    con->request_count++;
-                    srv->stats.total_requests++;
-                    con->keep_alive = con->request.keep_alive && 
-                                     (con->request_count < con->keep_alive_max_requests);
 
-                    /* Consume only this request's header bytes to preserve pipelined tail */
-                    if (con->request.content_length > 0) {
-                        size_t rem = she_buffer_len(con->read_buf) - header_len;
-                        if ((off_t)rem >= con->request.content_length) {
-                            she_buffer_consume(con->read_buf, header_len + (size_t)con->request.content_length);
-                        } else {
-                            /* Body not fully buffered yet; close after responding so keep-alive stays synchronized */
-                            she_buffer_consume(con->read_buf, header_len);
+                if (con->is_websocket) {
+                    int ws_rc = she_websocket_process_buffer(srv, con);
+                    if (ws_rc > 0) {
+                        con->state = SHE_CON_STATE_RESPONSE_START;
+                    } else if (ws_rc < 0) {
+                        if (!she_chunkqueue_is_empty(con->write_queue)) {
                             con->keep_alive = 0;
+                            con->state = SHE_CON_STATE_RESPONSE_START;
+                        } else {
+                            con->state = SHE_CON_STATE_CLOSE;
                         }
+                    } else if (eof_on_read) {
+                        con->state = SHE_CON_STATE_CLOSE;
                     } else {
+                        she_fdevent_event_set(srv->ev, con->fd,
+                                              want_write_on_read ? SHE_FDEVENT_OUT : SHE_FDEVENT_IN);
+                        done = 1;
+                    }
+                    break;
+                }
+
+                if (!con->headers_parsed) {
+                    size_t header_len = 0;
+                    int parse_res = she_http_request_parse(&con->request,
+                                                           she_buffer_cstr(con->read_buf),
+                                                           she_buffer_len(con->read_buf),
+                                                           &header_len);
+                    if (parse_res == 1) {
+                        con->request_count++;
+                        she_stats_inc_request(srv);
+                        con->keep_alive = con->request.keep_alive &&
+                                          (con->request_count < con->keep_alive_max_requests);
+
+                        /* 1. Security Check: Token-bucket IP Rate Limiting */
+                        if (srv->security && !she_security_check_rate_limit(srv->security, con->client_ip)) {
+                            she_buffer_consume(con->read_buf, header_len);
+                            she_generate_error_response(srv, con, 429);
+                            she_update_stats_status(srv, 429);
+                            she_stats_inc_rate_block(srv);
+                            con->keep_alive = 0;
+                            con->state = SHE_CON_STATE_WRITE;
+                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
+                            break;
+                        }
+
+                        /* 2. Security Check: Host Header Validation */
+                        if (srv->security && !she_security_validate_host(srv->security, she_buffer_cstr(con->request.host))) {
+                            she_buffer_consume(con->read_buf, header_len);
+                            she_generate_error_response(srv, con, 400);
+                            she_update_stats_status(srv, 400);
+                            she_stats_inc_host_rejection(srv);
+                            con->keep_alive = 0;
+                            con->state = SHE_CON_STATE_WRITE;
+                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
+                            break;
+                        }
+
+                        /* 3. Security Check: Request Smuggling Check */
+                        if (srv->security && she_security_check_smuggling(con) < 0) {
+                            she_buffer_consume(con->read_buf, header_len);
+                            she_generate_error_response(srv, con, 400);
+                            she_update_stats_status(srv, 400);
+                            con->keep_alive = 0;
+                            con->state = SHE_CON_STATE_WRITE;
+                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
+                            break;
+                        }
+
+                        /* 4. Security Check: Path Traversal / Illegal characters */
+                        if (!she_security_validate_uri(she_buffer_cstr(con->request.uri_raw))) {
+                            she_buffer_consume(con->read_buf, header_len);
+                            she_generate_error_response(srv, con, 403);
+                            she_update_stats_status(srv, 403);
+                            con->keep_alive = 0;
+                            con->state = SHE_CON_STATE_WRITE;
+                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
+                            break;
+                        }
+
+                        if (con->request.content_length > SHE_MAX_REQUEST_BODY_BYTES) {
+                            she_buffer_consume(con->read_buf, header_len);
+                            she_generate_error_response(srv, con, 413);
+                            con->keep_alive = 0;
+                            con->state = SHE_CON_STATE_WRITE;
+                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
+                            break;
+                        }
+
                         she_buffer_consume(con->read_buf, header_len);
-                    }
-                    
-                    /* 1. Security Check: Token-bucket IP Rate Limiting */
-                    if (srv->security && !she_security_check_rate_limit(srv->security, con->client_ip)) {
-                        she_generate_error_response(srv, con, 429);
-                        she_update_stats_status(srv, 429);
-                        con->keep_alive = 0;
-                        con->state = SHE_CON_STATE_WRITE;
-                        she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                        break;
-                    }
-                    
-                    /* 2. Security Check: Host Header Validation */
-                    if (srv->security && !she_security_validate_host(srv->security, she_buffer_cstr(con->request.host))) {
+                        con->headers_parsed = 1;
+
+                        if (con->request.content_length > 0) {
+                            const char *uri_path = she_buffer_cstr(con->request.uri_path);
+                            const char *p_prefix = (srv->config.proxy_path[0] != '\0') ? srv->config.proxy_path : "/proxy";
+                            size_t p_len = strlen(p_prefix);
+                            int wants_body = srv->config.proxy_enabled && uri_path &&
+                                             ((strncmp(uri_path, p_prefix, p_len) == 0 &&
+                                               (uri_path[p_len] == '\0' || uri_path[p_len] == '/')) ||
+                                              (strncmp(uri_path, "/upstream", 9) == 0 &&
+                                               (uri_path[9] == '\0' || uri_path[9] == '/')));
+
+                            size_t avail = she_buffer_len(con->read_buf);
+                            size_t need = (size_t)con->request.content_length;
+                            size_t take = avail < need ? avail : need;
+                            if (take > 0 && con->request_body) {
+                                she_buffer_append_string_len(con->request_body, she_buffer_cstr(con->read_buf), take);
+                                she_buffer_consume(con->read_buf, take);
+                            }
+                            con->body_bytes_remaining = con->request.content_length - (off_t)take;
+
+                            if (con->body_bytes_remaining == 0) {
+                                con->state = SHE_CON_STATE_REQUEST_END;
+                            } else if (!wants_body) {
+                                /* Non-proxy endpoints reject or handle immediately without stalling on partial bodies */
+                                con->keep_alive = 0;
+                                con->body_bytes_remaining = 0;
+                                con->state = SHE_CON_STATE_REQUEST_END;
+                            } else if (eof_on_read) {
+                                con->state = SHE_CON_STATE_CLOSE;
+                            } else {
+                                she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
+                                done = 1;
+                            }
+                        } else {
+                            con->state = SHE_CON_STATE_REQUEST_END;
+                        }
+                    } else if (parse_res == 0) {
+                        if (eof_on_read) {
+                            con->state = SHE_CON_STATE_CLOSE;
+                        } else {
+                            she_fdevent_event_set(srv->ev, con->fd,
+                                                  want_write_on_read ? SHE_FDEVENT_OUT : SHE_FDEVENT_IN);
+                            done = 1;
+                        }
+                    } else if (parse_res == -1) {
                         she_generate_error_response(srv, con, 400);
                         she_update_stats_status(srv, 400);
                         con->keep_alive = 0;
                         con->state = SHE_CON_STATE_WRITE;
                         she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                        break;
-                    }
-                    
-                    /* 3. Security Check: Request Smuggling Check */
-                    if (srv->security && she_security_check_smuggling(con) < 0) {
-                        she_generate_error_response(srv, con, 400);
-                        she_update_stats_status(srv, 400);
+                    } else if (parse_res == -2) {
+                        she_generate_error_response(srv, con, 414);
+                        she_update_stats_status(srv, 414);
                         con->keep_alive = 0;
                         con->state = SHE_CON_STATE_WRITE;
                         she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                        break;
-                    }
-                    
-                    /* 4. Security Check: Path Traversal / Illegal characters */
-                    if (!she_security_validate_uri(she_buffer_cstr(con->request.uri_raw))) {
-                        she_generate_error_response(srv, con, 403);
-                        she_update_stats_status(srv, 403);
+                    } else if (parse_res == -3) {
+                        she_generate_error_response(srv, con, 431);
+                        she_update_stats_status(srv, 431);
                         con->keep_alive = 0;
                         con->state = SHE_CON_STATE_WRITE;
                         she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                        break;
                     }
-                    
+                } else if (con->body_bytes_remaining > 0) {
+                    size_t avail = she_buffer_len(con->read_buf);
+                    size_t need = (size_t)con->body_bytes_remaining;
+                    size_t take = avail < need ? avail : need;
+                    if (take > 0 && con->request_body) {
+                        she_buffer_append_string_len(con->request_body, she_buffer_cstr(con->read_buf), take);
+                        she_buffer_consume(con->read_buf, take);
+                        con->body_bytes_remaining -= (off_t)take;
+                    }
+                    if (con->body_bytes_remaining == 0) {
+                        con->state = SHE_CON_STATE_REQUEST_END;
+                    } else if (eof_on_read) {
+                        con->state = SHE_CON_STATE_CLOSE;
+                    } else {
+                        she_fdevent_event_set(srv->ev, con->fd,
+                                              want_write_on_read ? SHE_FDEVENT_OUT : SHE_FDEVENT_IN);
+                        done = 1;
+                    }
+                } else {
                     con->state = SHE_CON_STATE_REQUEST_END;
-                } else if (parse_res == 0) {
-                    she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
-                    done = 1;
-                } else if (parse_res == -1) {
-                    she_generate_error_response(srv, con, 400);
-                    she_update_stats_status(srv, 400);
-                    con->keep_alive = 0;
-                    con->state = SHE_CON_STATE_WRITE;
-                    she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                } else if (parse_res == -2) {
-                    she_generate_error_response(srv, con, 414);
-                    she_update_stats_status(srv, 414);
-                    con->keep_alive = 0;
-                    con->state = SHE_CON_STATE_WRITE;
-                    she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                } else if (parse_res == -3) {
-                    she_generate_error_response(srv, con, 431);
-                    she_update_stats_status(srv, 431);
-                    con->keep_alive = 0;
-                    con->state = SHE_CON_STATE_WRITE;
-                    she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
                 }
                 break;
             }
@@ -464,9 +554,12 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     break;
                 }
                 
-                /* SHE Plugin Pipeline: Subrequest Start (mod_auth, mod_status, mod_fastcgi, mod_indexfile, mod_dirlisting) */
+                /* SHE Plugin Pipeline: Subrequest Start (mod_auth, mod_status, mod_proxy, mod_fastcgi, etc.) */
                 she_handler_t hook_res = she_plugins_call_handle_subrequest_start(srv, con);
                 if (hook_res == SHE_HANDLER_FINISHED) {
+                    if (con->proxy_ctx) {
+                        done = 1;
+                    }
                     break;
                 } else if (hook_res == SHE_HANDLER_ERROR) {
                     she_generate_error_response(srv, con, 500);
@@ -652,8 +745,7 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                             size_t gz_len = 0;
                             if (she_deflate_compress_gzip(raw_buf, (size_t)file_size, &gz_data, &gz_len) == 0 && gz_len < (size_t)file_size) {
                                 free(raw_buf);
-                                srv->stats.requests_compressed++;
-                                srv->stats.bytes_compressed_saved += (file_size - gz_len);
+                                she_stats_inc_compressed(srv, (uint64_t)(file_size - (off_t)gz_len));
                                 
                                 she_buffer_append_printf(con->response_headers,
                                     "HTTP/1.1 200 OK\r\n"
@@ -762,7 +854,7 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     : she_chunkqueue_write_chunk_to_socket(con->write_queue, con->fd);
                 if (w > 0) {
                     con->bytes_sent += w;
-                    srv->stats.bytes_written += w;
+                    she_stats_add_bytes_written(srv, (uint64_t)w);
                 }
                 
                 if (she_chunkqueue_is_empty(con->write_queue)) {
@@ -781,8 +873,26 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
             }
             
             case SHE_CON_STATE_RESPONSE_END: {
-                she_plugins_call_handle_response_done(srv, con);
-                
+                if (!con->is_websocket || !con->ws_handshake_logged) {
+                    she_plugins_call_handle_response_done(srv, con);
+                    if (con->is_websocket) {
+                        con->ws_handshake_logged = 1;
+                    }
+                }
+
+                if (con->is_websocket) {
+                    if (con->keep_alive) {
+                        con->state = SHE_CON_STATE_READ;
+                        if (she_buffer_is_empty(con->read_buf) && (!con->ssl || SSL_pending(con->ssl) == 0)) {
+                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
+                            done = 1;
+                        }
+                    } else {
+                        con->state = SHE_CON_STATE_CLOSE;
+                    }
+                    break;
+                }
+
                 if (con->keep_alive) {
                     con->state = SHE_CON_STATE_REQUEST_START;
                 } else {

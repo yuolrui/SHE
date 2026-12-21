@@ -136,12 +136,20 @@ const PRESETS = [
     desc: 'mod_rewrite transparently rewrites URI internally to /docs/index.html without client redirect.',
   },
   {
-    name: 'Reverse Proxy Gateway (mod_proxy)',
+    name: 'Live Reverse Proxy (/proxy -> 3000)',
     category: 'Phase 4',
     method: 'GET',
-    path: '/proxy?json=1',
+    path: '/proxy/api/c-server/status',
     headers: {},
-    desc: 'mod_proxy handles upstream gateway routing with X-Forwarded-For and X-Forwarded-Host headers.',
+    desc: 'mod_proxy forwards request asynchronously via epoll to 127.0.0.1:3000 with X-Forwarded-* headers.',
+  },
+  {
+    name: 'Reverse Proxy Telemetry (/proxy-status)',
+    category: 'Phase 4',
+    method: 'GET',
+    path: '/proxy-status?json=1',
+    headers: {},
+    desc: 'mod_proxy non-blocking epoll gateway diagnostics, active upstream sessions, and error counters.',
   },
   {
     name: 'WebSocket 101 Upgrade (mod_websocket)',

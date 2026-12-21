@@ -132,6 +132,264 @@
 #include <sys/socket.h>
 
 she_server_t *g_she_server = NULL;
+she_shared_stats_t *g_she_shared_stats = NULL;
+int g_she_worker_slot = 0;
+
+static int she_worker_slot_safe(void) {
+    if (g_she_worker_slot >= 0 && g_she_worker_slot < SHE_MAX_WORKERS) {
+        return g_she_worker_slot;
+    }
+    return 0;
+}
+
+void she_stats_inc_connection(she_server_t *srv) {
+    if (srv) {
+        srv->stats.active_connections++;
+        srv->stats.total_connections++;
+    }
+    if (g_she_shared_stats) {
+        int slot = she_worker_slot_safe();
+        atomic_fetch_add_explicit(&g_she_shared_stats->worker_active_connections[slot], 1U, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_she_shared_stats->total_connections, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_dec_connection(she_server_t *srv) {
+    if (srv && srv->stats.active_connections > 0) {
+        srv->stats.active_connections--;
+    }
+    if (g_she_shared_stats) {
+        int slot = she_worker_slot_safe();
+        uint32_t cur = atomic_load_explicit(&g_she_shared_stats->worker_active_connections[slot], memory_order_relaxed);
+        if (cur > 0) {
+            atomic_fetch_sub_explicit(&g_she_shared_stats->worker_active_connections[slot], 1U, memory_order_relaxed);
+        }
+    }
+}
+
+void she_stats_inc_request(she_server_t *srv) {
+    if (srv) srv->stats.total_requests++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->total_requests, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_add_bytes_read(she_server_t *srv, uint64_t bytes) {
+    if (bytes == 0) return;
+    if (srv) srv->stats.bytes_read += bytes;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->bytes_read, bytes, memory_order_relaxed);
+    }
+}
+
+void she_stats_add_bytes_written(she_server_t *srv, uint64_t bytes) {
+    if (bytes == 0) return;
+    if (srv) srv->stats.bytes_written += bytes;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->bytes_written, bytes, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_status(she_server_t *srv, int status) {
+    switch (status) {
+        case 200:
+            if (srv) srv->stats.status_200++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_200, 1ULL, memory_order_relaxed);
+            break;
+        case 206:
+            if (srv) srv->stats.status_206++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_206, 1ULL, memory_order_relaxed);
+            break;
+        case 301:
+            if (srv) srv->stats.status_301++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_301, 1ULL, memory_order_relaxed);
+            break;
+        case 302:
+            if (srv) srv->stats.status_302++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_302, 1ULL, memory_order_relaxed);
+            break;
+        case 304:
+            if (srv) srv->stats.status_304++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_304, 1ULL, memory_order_relaxed);
+            break;
+        case 400:
+            if (srv) srv->stats.status_400++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_400, 1ULL, memory_order_relaxed);
+            break;
+        case 401:
+            if (srv) srv->stats.status_401++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_401, 1ULL, memory_order_relaxed);
+            break;
+        case 403:
+            if (srv) srv->stats.status_403++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_403, 1ULL, memory_order_relaxed);
+            break;
+        case 404:
+            if (srv) srv->stats.status_404++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_404, 1ULL, memory_order_relaxed);
+            break;
+        case 405:
+            if (srv) srv->stats.status_405++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_405, 1ULL, memory_order_relaxed);
+            break;
+        case 429:
+            if (srv) srv->stats.status_429++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_429, 1ULL, memory_order_relaxed);
+            break;
+        case 500:
+        case 502:
+        case 504:
+            if (srv) srv->stats.status_500++;
+            if (g_she_shared_stats) atomic_fetch_add_explicit(&g_she_shared_stats->status_500, 1ULL, memory_order_relaxed);
+            break;
+        default:
+            break;
+    }
+}
+
+void she_stats_inc_compressed(she_server_t *srv, uint64_t bytes_saved) {
+    if (srv) {
+        srv->stats.requests_compressed++;
+        srv->stats.bytes_compressed_saved += bytes_saved;
+    }
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->requests_compressed, 1ULL, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_she_shared_stats->bytes_compressed_saved, bytes_saved, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_proxied(she_server_t *srv) {
+    if (srv) srv->stats.requests_proxied++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->requests_proxied, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_reload(she_server_t *srv, time_t reload_ts) {
+    if (srv) {
+        srv->stats.config_reloads++;
+        srv->stats.last_reload_time = reload_ts;
+    }
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->config_reloads, 1ULL, memory_order_relaxed);
+        atomic_store_explicit(&g_she_shared_stats->last_reload_time, reload_ts, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_rate_block(she_server_t *srv) {
+    if (srv) srv->stats.rate_blocks++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->rate_blocks, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_host_rejection(she_server_t *srv) {
+    if (srv) srv->stats.host_rejections++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->host_rejections, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_ws_handshake(she_server_t *srv) {
+    if (srv) {
+        srv->stats.ws_handshakes++;
+        srv->stats.ws_active_sessions++;
+    }
+    if (g_she_shared_stats) {
+        int slot = she_worker_slot_safe();
+        atomic_fetch_add_explicit(&g_she_shared_stats->ws_handshakes, 1ULL, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_she_shared_stats->worker_ws_sessions[slot], 1U, memory_order_relaxed);
+    }
+}
+
+void she_stats_dec_ws_session(she_server_t *srv) {
+    if (srv && srv->stats.ws_active_sessions > 0) {
+        srv->stats.ws_active_sessions--;
+    }
+    if (g_she_shared_stats) {
+        int slot = she_worker_slot_safe();
+        uint32_t cur = atomic_load_explicit(&g_she_shared_stats->worker_ws_sessions[slot], memory_order_relaxed);
+        if (cur > 0) {
+            atomic_fetch_sub_explicit(&g_she_shared_stats->worker_ws_sessions[slot], 1U, memory_order_relaxed);
+        }
+    }
+}
+
+void she_stats_inc_ws_rx(she_server_t *srv) {
+    if (srv) srv->stats.ws_frames_rx++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->ws_frames_rx, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_ws_tx(she_server_t *srv) {
+    if (srv) srv->stats.ws_frames_tx++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->ws_frames_tx, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_snapshot(const she_server_t *srv, she_server_stats_t *out) {
+    if (!out) return;
+    if (srv) {
+        *out = srv->stats;
+    } else {
+        memset(out, 0, sizeof(*out));
+    }
+
+    out->active_workers = (srv && srv->config.workers > 0) ? (uint32_t)srv->config.workers : 1U;
+    if (srv && srv->security) {
+        if (srv->security->total_rate_blocks > out->rate_blocks) {
+            out->rate_blocks = srv->security->total_rate_blocks;
+        }
+        if (srv->security->total_host_rejections > out->host_rejections) {
+            out->host_rejections = srv->security->total_host_rejections;
+        }
+    }
+
+    if (g_she_shared_stats) {
+        out->total_connections = atomic_load_explicit(&g_she_shared_stats->total_connections, memory_order_relaxed);
+        out->total_requests = atomic_load_explicit(&g_she_shared_stats->total_requests, memory_order_relaxed);
+        uint32_t sum_con = 0;
+        uint32_t sum_ws = 0;
+        for (int i = 0; i < SHE_MAX_WORKERS; i++) {
+            sum_con += atomic_load_explicit(&g_she_shared_stats->worker_active_connections[i], memory_order_relaxed);
+            sum_ws += atomic_load_explicit(&g_she_shared_stats->worker_ws_sessions[i], memory_order_relaxed);
+        }
+        out->active_connections = sum_con;
+        out->ws_active_sessions = sum_ws;
+        out->bytes_read = atomic_load_explicit(&g_she_shared_stats->bytes_read, memory_order_relaxed);
+        out->bytes_written = atomic_load_explicit(&g_she_shared_stats->bytes_written, memory_order_relaxed);
+        out->status_200 = atomic_load_explicit(&g_she_shared_stats->status_200, memory_order_relaxed);
+        out->status_206 = atomic_load_explicit(&g_she_shared_stats->status_206, memory_order_relaxed);
+        out->status_301 = atomic_load_explicit(&g_she_shared_stats->status_301, memory_order_relaxed);
+        out->status_302 = atomic_load_explicit(&g_she_shared_stats->status_302, memory_order_relaxed);
+        out->status_304 = atomic_load_explicit(&g_she_shared_stats->status_304, memory_order_relaxed);
+        out->status_400 = atomic_load_explicit(&g_she_shared_stats->status_400, memory_order_relaxed);
+        out->status_401 = atomic_load_explicit(&g_she_shared_stats->status_401, memory_order_relaxed);
+        out->status_403 = atomic_load_explicit(&g_she_shared_stats->status_403, memory_order_relaxed);
+        out->status_404 = atomic_load_explicit(&g_she_shared_stats->status_404, memory_order_relaxed);
+        out->status_405 = atomic_load_explicit(&g_she_shared_stats->status_405, memory_order_relaxed);
+        out->status_429 = atomic_load_explicit(&g_she_shared_stats->status_429, memory_order_relaxed);
+        out->status_500 = atomic_load_explicit(&g_she_shared_stats->status_500, memory_order_relaxed);
+        out->requests_compressed = atomic_load_explicit(&g_she_shared_stats->requests_compressed, memory_order_relaxed);
+        out->bytes_compressed_saved = atomic_load_explicit(&g_she_shared_stats->bytes_compressed_saved, memory_order_relaxed);
+        out->requests_proxied = atomic_load_explicit(&g_she_shared_stats->requests_proxied, memory_order_relaxed);
+        out->config_reloads = atomic_load_explicit(&g_she_shared_stats->config_reloads, memory_order_relaxed);
+        out->rate_blocks = atomic_load_explicit(&g_she_shared_stats->rate_blocks, memory_order_relaxed);
+        out->host_rejections = atomic_load_explicit(&g_she_shared_stats->host_rejections, memory_order_relaxed);
+        out->ws_handshakes = atomic_load_explicit(&g_she_shared_stats->ws_handshakes, memory_order_relaxed);
+        out->ws_frames_rx = atomic_load_explicit(&g_she_shared_stats->ws_frames_rx, memory_order_relaxed);
+        out->ws_frames_tx = atomic_load_explicit(&g_she_shared_stats->ws_frames_tx, memory_order_relaxed);
+        out->worker_restarts = atomic_load_explicit(&g_she_shared_stats->worker_restarts, memory_order_relaxed);
+        uint32_t w_act = atomic_load_explicit(&g_she_shared_stats->active_workers, memory_order_relaxed);
+        if (w_act > 0) out->active_workers = w_act;
+        time_t st = atomic_load_explicit(&g_she_shared_stats->start_time, memory_order_relaxed);
+        if (st > 0) out->start_time = st;
+        time_t lr = atomic_load_explicit(&g_she_shared_stats->last_reload_time, memory_order_relaxed);
+        if (lr > 0) out->last_reload_time = lr;
+    }
+}
 
 static void she_server_accept_loop(she_server_t *srv, int listen_fd, int is_tls) {
     if (!srv || listen_fd < 0) return;
@@ -184,8 +442,7 @@ static void she_server_accept_loop(she_server_t *srv, int listen_fd, int is_tls)
         con->keep_alive_max_requests = srv->config.max_keepalive_requests;
         
         srv->fd_to_con[client_fd] = con;
-        srv->stats.active_connections++;
-        srv->stats.total_connections++;
+        she_stats_inc_connection(srv);
         
         if (she_fdevent_register(srv->ev, client_fd, she_connection_handle_fdevent, con) != 0) {
             she_server_close_connection(srv, con);
@@ -505,18 +762,19 @@ void she_server_stop(she_server_t *srv) {
 
 void she_server_close_connection(she_server_t *srv, she_connection_t *con) {
     if (!srv || !con) return;
-    
+
+    she_proxy_cleanup_connection(srv, con);
+    she_websocket_on_close(srv, con);
+
     int fd = con->fd;
     if (fd >= 0 && fd < srv->max_con_fds) {
         she_fdevent_unregister(srv->ev, fd);
         close(fd);
         srv->fd_to_con[fd] = NULL;
     }
-    
-    if (srv->stats.active_connections > 0) {
-        srv->stats.active_connections--;
-    }
-    
+
+    she_stats_dec_connection(srv);
+
     she_connection_free(con);
 }
 
@@ -531,11 +789,16 @@ static void she_server_check_timeouts(she_server_t *srv) {
     for (int i = 0; i < srv->max_con_fds; i++) {
         she_connection_t *con = srv->fd_to_con[i];
         if (!con) continue;
+        if (con->proxy_ctx) {
+            she_proxy_check_timeout(srv, con, now, read_limit);
+            continue;
+        }
         if (con->is_tls && !con->tls_handshake_done &&
             (now - con->request_start_time) >= read_limit) {
             she_server_close_connection(srv, con);
-        } else if (con->state == SHE_CON_STATE_READ &&
-            !she_buffer_is_empty(con->read_buf) &&
+        } else if (!con->is_websocket &&
+            con->state == SHE_CON_STATE_READ &&
+            (!she_buffer_is_empty(con->read_buf) || con->headers_parsed) &&
             (now - con->request_start_time) >= read_limit) {
             /* Slowloris mitigation: respond 408 Request Timeout and close partial requests */
             static const char resp_408[] =
@@ -580,8 +843,7 @@ int she_server_hot_reload_config(she_server_t *srv, const char *conf_path) {
             srv->security->config = updated.security_cfg;
         }
     }
-    srv->stats.config_reloads++;
-    srv->stats.last_reload_time = time(NULL);
+    she_stats_inc_reload(srv, time(NULL));
     return loaded;
 }
 

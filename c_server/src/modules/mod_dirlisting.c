@@ -141,7 +141,7 @@ static she_handler_t mod_dirlisting_subrequest_start(she_server_t *srv, she_conn
     get_http_date(time(NULL), cur_date, sizeof(cur_date));
     
     con->http_status = 200;
-    srv->stats.status_200++;
+    she_stats_inc_status(srv, 200);
     
     she_buffer_reset(con->response_headers);
     she_chunkqueue_reset(con->write_queue);
