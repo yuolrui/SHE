@@ -560,6 +560,14 @@ static she_handler_t mod_proxy_subrequest_start(she_server_t *srv, she_connectio
         return SHE_HANDLER_GO_ON;
     }
 
+    if (con->is_http2) {
+        con->keep_alive = 0;
+        she_generate_error_response(srv, con, 501);
+        she_stats_inc_status(srv, 501);
+        con->state = SHE_CON_STATE_RESPONSE_START;
+        return SHE_HANDLER_FINISHED;
+    }
+
     const char *backend = srv->config.proxy_backend[0] ? srv->config.proxy_backend : "127.0.0.1:3000";
     char target_host[128] = {0};
     char target_port[16] = {0};

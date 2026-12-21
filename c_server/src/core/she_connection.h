@@ -85,9 +85,16 @@ typedef struct she_connection {
     /* Non-blocking reverse proxy context (owned by mod_proxy) */
     void *proxy_ctx;
 
+    /* Non-blocking FastCGI 1.0 upstream context (owned by mod_fastcgi) */
+    void *fcgi_ctx;
+
     /* RFC 6455 WebSocket full-duplex upgrade state */
     int is_websocket;
     int ws_handshake_logged;
+
+    /* RFC 9113 HTTP/2 (h2c / ALPN h2) connection state */
+    int is_http2;
+    void *h2_ctx;
     
     /* Response metrics */
     off_t bytes_sent;
@@ -119,6 +126,8 @@ const char *she_connection_state_to_str(she_con_state_t state);
 int she_connection_state_machine(she_server_t *srv, she_connection_t *con);
 void she_connection_handle_fdevent(void *context, int revents);
 void she_generate_error_response(she_server_t *srv, she_connection_t *con, int status);
+int she_connection_run_security_checks(she_server_t *srv, she_connection_t *con);
+int she_connection_serve_static_response(she_server_t *srv, she_connection_t *con);
 
 /* Compatibility macros */
 #define connection_init she_connection_init

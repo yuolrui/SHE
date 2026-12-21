@@ -108,6 +108,14 @@ int she_config_load_file(she_server_config_t *cfg, const char *filepath) {
             snprintf(cfg->ssl_cert_file, sizeof(cfg->ssl_cert_file), "%s", val);
         } else if (strcmp(key, "ssl.key") == 0) {
             snprintf(cfg->ssl_key_file, sizeof(cfg->ssl_key_file), "%s", val);
+        } else if (strcmp(key, "fastcgi.enable") == 0) {
+            cfg->fastcgi_enabled = atoi(val);
+        } else if (strcmp(key, "fastcgi.path") == 0) {
+            snprintf(cfg->fastcgi_path, sizeof(cfg->fastcgi_path), "%s", val);
+        } else if (strcmp(key, "fastcgi.backend") == 0) {
+            snprintf(cfg->fastcgi_backend, sizeof(cfg->fastcgi_backend), "%s", val);
+        } else if (strcmp(key, "http2.enable") == 0) {
+            cfg->http2_enabled = atoi(val);
         }
     }
     

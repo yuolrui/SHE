@@ -329,6 +329,48 @@ void she_stats_inc_ws_tx(she_server_t *srv) {
     }
 }
 
+void she_stats_inc_fcgi_req(she_server_t *srv) {
+    if (srv) srv->stats.fcgi_requests++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->fcgi_requests, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_fcgi_err(she_server_t *srv) {
+    if (srv) srv->stats.fcgi_errors++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->fcgi_errors, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_h2_conn(she_server_t *srv) {
+    if (srv) srv->stats.h2_connections++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->h2_connections, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_h2_stream(she_server_t *srv) {
+    if (srv) srv->stats.h2_streams++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->h2_streams, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_h2_rx(she_server_t *srv) {
+    if (srv) srv->stats.h2_frames_rx++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->h2_frames_rx, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_h2_tx(she_server_t *srv) {
+    if (srv) srv->stats.h2_frames_tx++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->h2_frames_tx, 1ULL, memory_order_relaxed);
+    }
+}
+
 void she_stats_snapshot(const she_server_t *srv, she_server_stats_t *out) {
     if (!out) return;
     if (srv) {
@@ -381,6 +423,12 @@ void she_stats_snapshot(const she_server_t *srv, she_server_stats_t *out) {
         out->ws_handshakes = atomic_load_explicit(&g_she_shared_stats->ws_handshakes, memory_order_relaxed);
         out->ws_frames_rx = atomic_load_explicit(&g_she_shared_stats->ws_frames_rx, memory_order_relaxed);
         out->ws_frames_tx = atomic_load_explicit(&g_she_shared_stats->ws_frames_tx, memory_order_relaxed);
+        out->fcgi_requests = atomic_load_explicit(&g_she_shared_stats->fcgi_requests, memory_order_relaxed);
+        out->fcgi_errors = atomic_load_explicit(&g_she_shared_stats->fcgi_errors, memory_order_relaxed);
+        out->h2_connections = atomic_load_explicit(&g_she_shared_stats->h2_connections, memory_order_relaxed);
+        out->h2_streams = atomic_load_explicit(&g_she_shared_stats->h2_streams, memory_order_relaxed);
+        out->h2_frames_rx = atomic_load_explicit(&g_she_shared_stats->h2_frames_rx, memory_order_relaxed);
+        out->h2_frames_tx = atomic_load_explicit(&g_she_shared_stats->h2_frames_tx, memory_order_relaxed);
         out->worker_restarts = atomic_load_explicit(&g_she_shared_stats->worker_restarts, memory_order_relaxed);
         uint32_t w_act = atomic_load_explicit(&g_she_shared_stats->active_workers, memory_order_relaxed);
         if (w_act > 0) out->active_workers = w_act;
@@ -488,6 +536,10 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
         srv->config.security_cfg.enable_security_headers = 1;
         srv->config.security_cfg.strict_host_check = 1;
         srv->config.security_cfg.block_smuggling = 1;
+        srv->config.fastcgi_enabled = 1;
+        strcpy(srv->config.fastcgi_path, "/fastcgi");
+        srv->config.fastcgi_backend[0] = '\0';
+        srv->config.http2_enabled = 1;
     }
     
     srv->srv_socket = -1;
@@ -764,6 +816,8 @@ void she_server_close_connection(she_server_t *srv, she_connection_t *con) {
     if (!srv || !con) return;
 
     she_proxy_cleanup_connection(srv, con);
+    she_fastcgi_cleanup_connection(srv, con);
+    she_http2_cleanup_connection(srv, con);
     she_websocket_on_close(srv, con);
 
     int fd = con->fd;
@@ -793,10 +847,14 @@ static void she_server_check_timeouts(she_server_t *srv) {
             she_proxy_check_timeout(srv, con, now, read_limit);
             continue;
         }
+        if (con->fcgi_ctx) {
+            she_fastcgi_check_timeout(srv, con, now, read_limit);
+            continue;
+        }
         if (con->is_tls && !con->tls_handshake_done &&
             (now - con->request_start_time) >= read_limit) {
             she_server_close_connection(srv, con);
-        } else if (!con->is_websocket &&
+        } else if (!con->is_websocket && !con->is_http2 &&
             con->state == SHE_CON_STATE_READ &&
             (!she_buffer_is_empty(con->read_buf) || con->headers_parsed) &&
             (now - con->request_start_time) >= read_limit) {

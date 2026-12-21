@@ -9,28 +9,38 @@
 
 static SSL_CTX *g_ssl_ctx = NULL;
 static int g_ssl_cert_loaded = 0;
+static int g_ssl_alpn_h2 = 1;
 
 static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
                           const unsigned char *in, unsigned int inlen, void *arg) {
     (void)ssl;
     (void)arg;
+    const unsigned char *h1_ptr = NULL;
     unsigned int i = 0;
     while (i < inlen) {
         unsigned char len = in[i++];
         if (i + len > inlen) break;
-        if (len == 8 && memcmp(&in[i], "http/1.1", 8) == 0) {
+        if (g_ssl_alpn_h2 && len == 2 && memcmp(&in[i], "h2", 2) == 0) {
             *out = &in[i];
-            *outlen = 8;
+            *outlen = 2;
             return SSL_TLSEXT_ERR_OK;
         }
+        if (len == 8 && memcmp(&in[i], "http/1.1", 8) == 0) {
+            h1_ptr = &in[i];
+        }
         i += len;
+    }
+    if (h1_ptr) {
+        *out = h1_ptr;
+        *outlen = 8;
+        return SSL_TLSEXT_ERR_OK;
     }
     return SSL_TLSEXT_ERR_NOACK;
 }
 
 static she_handler_t mod_ssl_init(she_server_t *srv, she_plugin_t *p) {
     (void)p;
-    (void)srv;
+    g_ssl_alpn_h2 = (srv && srv->config.http2_enabled) ? 1 : 0;
     
     SSL_library_init();
     OpenSSL_add_all_algorithms();
@@ -53,7 +63,7 @@ static she_handler_t mod_ssl_init(she_server_t *srv, she_plugin_t *p) {
     SSL_CTX_set_ciphersuites(g_ssl_ctx, 
         "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256");
         
-    /* Configure ALPN callback for HTTP/1.1 */
+    /* Configure ALPN callback for HTTP/2 (h2) and HTTP/1.1 */
     SSL_CTX_set_alpn_select_cb(g_ssl_ctx, alpn_select_cb, NULL);
     
     return SHE_HANDLER_GO_ON;
@@ -77,6 +87,7 @@ SSL_CTX *she_ssl_get_context(void) {
 int she_ssl_configure(const she_server_config_t *cfg) {
     g_ssl_cert_loaded = 0;
     if (!g_ssl_ctx) return -1;
+    g_ssl_alpn_h2 = (cfg && cfg->http2_enabled) ? 1 : 0;
     if (!cfg || !cfg->ssl_enabled) return 0;
 
     if (!cfg->ssl_cert_file[0] || !cfg->ssl_key_file[0]) {
@@ -130,6 +141,8 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
             ? (srv->config.ssl_tls_port > 0 ? srv->config.ssl_tls_port : srv->config.port)
             : 0;
         int conn_tls = (con->is_tls) ? 1 : 0;
+        const char *alpn_json = g_ssl_alpn_h2 ? "[\"h2\", \"http/1.1\"]" : "[\"http/1.1\"]";
+        const char *alpn_text = g_ssl_alpn_h2 ? "h2, http/1.1" : "http/1.1";
 
         if (is_json) {
             body_len = snprintf(body, sizeof(body),
@@ -144,7 +157,7 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 "  \"openssl_version\": \"%s\",\n"
                 "  \"min_tls_version\": \"TLSv1.2\",\n"
                 "  \"max_tls_version\": \"TLSv1.3\",\n"
-                "  \"alpn_protocols\": [\"http/1.1\"],\n"
+                "  \"alpn_protocols\": %s,\n"
                 "  \"tls13_ciphers\": [\n"
                 "    \"TLS_AES_256_GCM_SHA384\",\n"
                 "    \"TLS_CHACHA20_POLY1305_SHA256\",\n"
@@ -157,7 +170,8 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 g_ssl_cert_loaded ? "true" : "false",
                 conn_tls ? "true" : "false",
                 listener_tls ? "native-openssl" : "external-https-reverse-proxy",
-                OpenSSL_version(OPENSSL_VERSION));
+                OpenSSL_version(OPENSSL_VERSION),
+                alpn_json);
         } else {
             body_len = snprintf(body, sizeof(body),
                 "<!DOCTYPE html><html><head><title>SHE TLS 1.3 Transport Security</title>\n"
@@ -176,7 +190,7 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 "OpenSSL Version:    %s\n"
                 "Listener Mode:      %s (TLS port: %d)\n"
                 "Supported Versions: TLSv1.2, TLSv1.3\n"
-                "ALPN Protocols:     http/1.1\n"
+                "ALPN Protocols:     %s\n"
                 "TLS 1.3 Ciphers:    TLS_AES_256_GCM_SHA384\n"
                 "                    TLS_CHACHA20_POLY1305_SHA256\n"
                 "                    TLS_AES_128_GCM_SHA256\n"
@@ -187,7 +201,8 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 srv->config.server_tag,
                 OpenSSL_version(OPENSSL_VERSION),
                 listener_tls ? "Native OpenSSL HTTPS" : "Plaintext HTTP/1.1 (terminate TLS at HTTPS reverse proxy for Basic Auth)",
-                tls_port);
+                tls_port,
+                alpn_text);
         }
         
         she_buffer_append_printf(con->response_headers,

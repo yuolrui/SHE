@@ -232,6 +232,14 @@ static she_handler_t mod_websocket_subrequest_start(she_server_t *srv, she_conne
                         (connection && strcasestr(connection, "Upgrade") != NULL);
 
     if (is_ws_upgrade) {
+        if (con->is_http2) {
+            con->keep_alive = 0;
+            she_generate_error_response(srv, con, 400);
+            she_stats_inc_status(srv, 400);
+            con->state = SHE_CON_STATE_RESPONSE_START;
+            return SHE_HANDLER_FINISHED;
+        }
+
         if (con->request.method != SHE_HTTP_METHOD_GET) {
             con->keep_alive = 0;
             she_generate_error_response(srv, con, 405);

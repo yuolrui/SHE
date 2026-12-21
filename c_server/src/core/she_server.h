@@ -58,6 +58,14 @@ typedef struct {
     int ssl_tls_port;           /* 0 = TLS on server.port, >0 = dedicated HTTPS listener port */
     char ssl_cert_file[256];
     char ssl_key_file[256];
+
+    /* FastCGI 1.0 TCP upstream gateway settings (mod_fastcgi) */
+    int fastcgi_enabled;
+    char fastcgi_path[128];     /* e.g. "/fastcgi" */
+    char fastcgi_backend[128];  /* e.g. "127.0.0.1:9000" (empty = local diagnostic framing mode) */
+
+    /* HTTP/2 binary framing settings (mod_http2) */
+    int http2_enabled;          /* 1 = enable h2c prior-knowledge & TLS ALPN h2 */
 } she_server_config_t;
 
 typedef struct {
@@ -100,6 +108,14 @@ typedef struct {
     uint64_t host_rejections;
     uint64_t worker_restarts;
     uint32_t active_workers;
+
+    /* FastCGI & HTTP/2 dataplane metrics */
+    uint64_t fcgi_requests;
+    uint64_t fcgi_errors;
+    uint64_t h2_connections;
+    uint64_t h2_streams;
+    uint64_t h2_frames_rx;
+    uint64_t h2_frames_tx;
 } she_server_stats_t;
 
 typedef struct {
@@ -133,6 +149,12 @@ typedef struct {
     _Atomic uint64_t ws_frames_tx;
     _Atomic uint64_t worker_restarts;
     _Atomic uint32_t active_workers;
+    _Atomic uint64_t fcgi_requests;
+    _Atomic uint64_t fcgi_errors;
+    _Atomic uint64_t h2_connections;
+    _Atomic uint64_t h2_streams;
+    _Atomic uint64_t h2_frames_rx;
+    _Atomic uint64_t h2_frames_tx;
     _Atomic time_t start_time;
     _Atomic time_t last_reload_time;
 } she_shared_stats_t;
@@ -190,6 +212,12 @@ void she_stats_inc_ws_handshake(she_server_t *srv);
 void she_stats_dec_ws_session(she_server_t *srv);
 void she_stats_inc_ws_rx(she_server_t *srv);
 void she_stats_inc_ws_tx(she_server_t *srv);
+void she_stats_inc_fcgi_req(she_server_t *srv);
+void she_stats_inc_fcgi_err(she_server_t *srv);
+void she_stats_inc_h2_conn(she_server_t *srv);
+void she_stats_inc_h2_stream(she_server_t *srv);
+void she_stats_inc_h2_rx(she_server_t *srv);
+void she_stats_inc_h2_tx(she_server_t *srv);
 void she_stats_snapshot(const she_server_t *srv, she_server_stats_t *out);
 
 /* Compatibility macros */

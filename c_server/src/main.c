@@ -157,6 +157,10 @@ int main(int argc, char *argv[]) {
     config.proxy_enabled = 1;
     strcpy(config.proxy_path, "/proxy");
     strcpy(config.proxy_backend, "127.0.0.1:3000");
+    config.fastcgi_enabled = 1;
+    strcpy(config.fastcgi_path, "/fastcgi");
+    config.fastcgi_backend[0] = '\0';
+    config.http2_enabled = 1;
     
     /* Pre-scan -c <conf> so explicit CLI flags always override config file values */
     const char *explicit_conf = NULL;

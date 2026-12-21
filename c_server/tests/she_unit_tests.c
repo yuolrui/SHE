@@ -18,6 +18,8 @@
 #include "modules/mod_tc_flower.h"
 #include "modules/mod_ssl.h"
 #include "modules/mod_websocket.h"
+#include "modules/mod_fastcgi.h"
+#include "modules/mod_http2.h"
 #include "modules/mod_nanocore.h"
 #include "modules/mod_neural_routing.h"
 #include "modules/mod_waveguide.h"
@@ -835,6 +837,262 @@ static void test_websocket_rfc6455_and_shared_stats(void) {
     free(srv);
 }
 
+static void test_fastcgi_protocol_and_cgi_parser(void) {
+    /* 1. FCGI_PARAMS short (<128) and extended (>=128) name-value length encoding */
+    she_buffer_t *pb = she_buffer_init_size(256);
+    SHE_TEST_ASSERT(pb != NULL, "allocate buffer for FastCGI param encoding test");
+    char long_val[140];
+    memset(long_val, 'x', sizeof(long_val) - 1);
+    long_val[sizeof(long_val) - 1] = '\0';
+
+    SHE_TEST_ASSERT(she_fastcgi_encode_param(pb, "SCRIPT_NAME", "/fastcgi") == 0, "encode short FastCGI param");
+    SHE_TEST_ASSERT(she_fastcgi_encode_param(pb, "X_LONG", long_val) == 0, "encode extended FastCGI param >=128 bytes");
+    const uint8_t *pbytes = (const uint8_t *)she_buffer_cstr(pb);
+    SHE_TEST_ASSERT(pbytes[0] == 11 && pbytes[1] == 8 && memcmp(pbytes + 2, "SCRIPT_NAME/fastcgi", 19) == 0,
+                    "short FastCGI param wire format matches FastCGI 1.0 spec");
+    /* Long value starts at offset 21: nameLen=6 (0x06), valLen=139 (0x8000008B) */
+    SHE_TEST_ASSERT(pbytes[21] == 6 && (pbytes[22] & 0x80) != 0 && pbytes[25] == 139,
+                    "extended FastCGI >=128B length uses 31-bit MSB flag encoding");
+    she_buffer_free(pb);
+
+    /* 2. Full FastCGI 1.0 client stream serialization + Authorization credential stripping */
+    she_server_t *srv = (she_server_t *)calloc(1, sizeof(she_server_t));
+    SHE_TEST_ASSERT(srv != NULL, "allocate mock server for FastCGI stream unit test");
+    srv->config.port = 8899;
+    strcpy(srv->config.document_root, "./www");
+    strcpy(srv->config.server_tag, "SHE-Unit/1.0");
+    srv->config.fastcgi_enabled = 1;
+    strcpy(srv->config.fastcgi_path, "/fastcgi");
+
+    she_connection_t *con = she_connection_init(-1, NULL);
+    const char *req_raw =
+        "POST /fastcgi/app.php?q=1 HTTP/1.1\r\n"
+        "Host: 127.0.0.1:8899\r\n"
+        "Authorization: Basic c2VjcmV0OnBhc3M=\r\n"
+        "X-Custom-Hdr: alpha\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: 9\r\n\r\n";
+    size_t hlen = 0;
+    SHE_TEST_ASSERT(she_http_request_parse(&con->request, req_raw, strlen(req_raw), &hlen) == 1,
+                    "parse HTTP POST request for FastCGI serialization");
+    she_buffer_append_string_len(con->request_body, "{\"k\":123}", 9);
+
+    she_buffer_t *stream = she_buffer_init_size(1024);
+    SHE_TEST_ASSERT(she_fastcgi_build_request_stream(srv, con, 1, stream) == 0,
+                    "build complete FastCGI 1.0 BEGIN_REQUEST/PARAMS/STDIN wire stream");
+    const uint8_t *sb = (const uint8_t *)she_buffer_cstr(stream);
+    size_t slen = she_buffer_len(stream);
+    SHE_TEST_ASSERT(slen > 32 && sb[0] == FCGI_VERSION_1 && sb[1] == FCGI_BEGIN_REQUEST &&
+                    sb[8] == 0 && sb[9] == FCGI_RESPONDER,
+                    "FastCGI stream starts with FCGI_BEGIN_REQUEST RESPONDER record");
+
+    int saw_custom = 0;
+    int saw_auth = 0;
+    for (size_t i = 0; i + 16 < slen; i++) {
+        if (memcmp(sb + i, "HTTP_X_CUSTOM_HDR", 17) == 0) saw_custom = 1;
+        if (memcmp(sb + i, "HTTP_AUTHORIZATION", 18) == 0) saw_auth = 1;
+    }
+    SHE_TEST_ASSERT(saw_custom == 1 && saw_auth == 0,
+                    "FastCGI encodes HTTP_X_CUSTOM_HDR and strips SHE Authorization header");
+    she_buffer_free(stream);
+    she_connection_free(con);
+    free(srv);
+
+    /* 3. CGI response parser (\r\n\r\n with Status: 201 and \n\n with default 200) */
+    const char *cgi1 = "Status: 201 Created\r\nContent-Type: application/json\r\nX-Upstream: php-fpm\r\n\r\n{\"created\":true}";
+    int st = 0;
+    char reason[64] = {0};
+    char hdrs[512] = {0};
+    const char *body = NULL;
+    size_t blen = 0;
+    SHE_TEST_ASSERT(she_fastcgi_parse_cgi_response(cgi1, strlen(cgi1), &st, reason, sizeof(reason),
+                                                   hdrs, sizeof(hdrs), &body, &blen) == 0 &&
+                    st == 201 && strcmp(reason, "Created") == 0 &&
+                    blen == 16 && memcmp(body, "{\"created\":true}", 16) == 0 &&
+                    strstr(hdrs, "Content-Type: application/json\r\n") != NULL,
+                    "CGI parser extracts custom 201 Status, headers, and CRLFCRLF body");
+
+    const char *cgi2 = "Content-Type: text/plain\n\nhello-lf";
+    SHE_TEST_ASSERT(she_fastcgi_parse_cgi_response(cgi2, strlen(cgi2), &st, reason, sizeof(reason),
+                                                   hdrs, sizeof(hdrs), &body, &blen) == 0 &&
+                    st == 200 && blen == 8 && memcmp(body, "hello-lf", 8) == 0,
+                    "CGI parser handles LFLF separator and defaults to 200 OK");
+}
+
+static size_t h2_find_first_frame_with_type(const uint8_t *buf, size_t len, uint8_t target_type,
+                                            uint32_t target_sid, uint8_t *out_flags,
+                                            const uint8_t **out_payload, uint32_t *out_plen) {
+    size_t off = 0;
+    while (off + 9 <= len) {
+        uint32_t flen = ((uint32_t)buf[off] << 16) | ((uint32_t)buf[off + 1] << 8) | (uint32_t)buf[off + 2];
+        uint8_t ftype = buf[off + 3];
+        uint8_t fflags = buf[off + 4];
+        uint32_t sid = (((uint32_t)(buf[off + 5] & 0x7F)) << 24) |
+                       ((uint32_t)buf[off + 6] << 16) |
+                       ((uint32_t)buf[off + 7] << 8) |
+                       (uint32_t)buf[off + 8];
+        if (off + 9 + flen > len) break;
+        if (ftype == target_type && sid == target_sid) {
+            if (out_flags) *out_flags = fflags;
+            if (out_payload) *out_payload = buf + off + 9;
+            if (out_plen) *out_plen = flen;
+            return off + 9 + flen;
+        }
+        off += 9 + flen;
+    }
+    return 0;
+}
+
+static void test_http2_hpack_huffman_and_framing(void) {
+    /* 1. RFC 7541 Appendix C canonical Huffman decoding vectors */
+    const uint8_t huff_host[] = {0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff};
+    const uint8_t huff_nc[] = {0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf};
+    const uint8_t huff_ck[] = {0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xa9, 0x7d, 0x7f};
+    const uint8_t huff_cv[] = {0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xb8, 0xe8, 0xb4, 0xbf};
+    char dec[128] = {0};
+    size_t dlen = 0;
+
+    SHE_TEST_ASSERT(she_http2_huffman_decode(huff_host, sizeof(huff_host), dec, sizeof(dec), &dlen) == 0 &&
+                    strcmp(dec, "www.example.com") == 0,
+                    "HPACK Huffman decodes RFC 7541 C.4.1 www.example.com");
+    SHE_TEST_ASSERT(she_http2_huffman_decode(huff_nc, sizeof(huff_nc), dec, sizeof(dec), &dlen) == 0 &&
+                    strcmp(dec, "no-cache") == 0,
+                    "HPACK Huffman decodes RFC 7541 C.4.2 no-cache");
+    SHE_TEST_ASSERT(she_http2_huffman_decode(huff_ck, sizeof(huff_ck), dec, sizeof(dec), &dlen) == 0 &&
+                    strcmp(dec, "custom-key") == 0,
+                    "HPACK Huffman decodes RFC 7541 C.4.3 custom-key");
+    SHE_TEST_ASSERT(she_http2_huffman_decode(huff_cv, sizeof(huff_cv), dec, sizeof(dec), &dlen) == 0 &&
+                    strcmp(dec, "custom-value") == 0,
+                    "HPACK Huffman decodes RFC 7541 C.4.3 custom-value");
+
+    /* 2. Full HTTP/2 h2c Preface, SETTINGS, PING, HPACK HEADERS -> Security/Auth/Static dispatch */
+    she_server_t *srv = (she_server_t *)calloc(1, sizeof(she_server_t));
+    SHE_TEST_ASSERT(srv != NULL, "allocate mock server for HTTP/2 unit tests");
+    strcpy(srv->config.document_root, "./www");
+    strcpy(srv->config.server_tag, "SHE-H2-Unit/1.0");
+    srv->config.http2_enabled = 1;
+    srv->config.auth_enabled = 1;
+    strcpy(srv->config.auth_path, "/secure/");
+    strcpy(srv->config.auth_user, "h2unit");
+    strcpy(srv->config.auth_pass, "h2secretpass12");
+    srv->is_running = 1;
+    srv->security = she_security_init(NULL);
+    she_plugins_init(srv);
+    she_plugins_register(srv, mod_auth_plugin_init());
+    she_plugins_register(srv, mod_http2_plugin_init());
+
+    she_shared_stats_t sh;
+    memset(&sh, 0, sizeof(sh));
+    g_she_shared_stats = &sh;
+    g_she_worker_slot = 0;
+
+    she_connection_t *con = she_connection_init(-1, NULL);
+    con->keep_alive = 1;
+    SHE_TEST_ASSERT(she_http2_upgrade_connection(srv, con) == 0 && con->is_http2 == 1,
+                    "she_http2_upgrade_connection initializes HTTP/2 context");
+
+    /* Client sends 24-byte preface + empty SETTINGS + PING("SHE_PING") */
+    she_buffer_append_string_len(con->read_buf, SHE_H2_PREFACE, SHE_H2_PREFACE_LEN);
+    uint8_t client_settings[9];
+    she_http2_pack_frame_header(client_settings, 0, SHE_H2_FRAME_SETTINGS, SHE_H2_FLAG_NONE, 0);
+    she_buffer_append_string_len(con->read_buf, (const char *)client_settings, 9);
+
+    uint8_t ping_frame[17];
+    she_http2_pack_frame_header(ping_frame, 8, SHE_H2_FRAME_PING, SHE_H2_FLAG_NONE, 0);
+    memcpy(ping_frame + 9, "SHE_PING", 8);
+    she_buffer_append_string_len(con->read_buf, (const char *)ping_frame, sizeof(ping_frame));
+
+    SHE_TEST_ASSERT(she_http2_process_buffer(srv, con) == 1 && she_buffer_is_empty(con->read_buf) == 1,
+                    "HTTP/2 consumes preface + SETTINGS + PING and queues outbound frames");
+
+    char out_buf[8192];
+    size_t out_len = 0;
+    collect_chunkqueue_bytes(con->write_queue, out_buf, sizeof(out_buf), &out_len);
+    uint8_t fflags = 0;
+    const uint8_t *fpay = NULL;
+    uint32_t fplen = 0;
+    SHE_TEST_ASSERT(h2_find_first_frame_with_type((const uint8_t *)out_buf, out_len, SHE_H2_FRAME_SETTINGS, 0, &fflags, &fpay, &fplen) > 0 &&
+                    fflags == 0 && fplen == 24,
+                    "HTTP/2 emits Server SETTINGS frame (4 params = 24 bytes)");
+    SHE_TEST_ASSERT(h2_find_first_frame_with_type((const uint8_t *)out_buf, out_len, SHE_H2_FRAME_PING, 0, &fflags, &fpay, &fplen) > 0 &&
+                    (fflags & SHE_H2_FLAG_ACK) != 0 && fplen == 8 && memcmp(fpay, "SHE_PING", 8) == 0,
+                    "HTTP/2 replies to PING with PING ACK and identical 8-byte opaque payload");
+
+    /* Stream 1: GET /h2-status?json=1 anonymously -> expects :status 401 (static index 8? Wait 401 literal!) */
+    she_chunkqueue_reset(con->write_queue);
+    uint8_t hpack_anon[64];
+    size_t hp_len = 0;
+    hpack_anon[hp_len++] = 0x82; /* :method: GET */
+    hpack_anon[hp_len++] = 0x86; /* :scheme: http */
+    hpack_anon[hp_len++] = 0x04; /* :path literal without indexing */
+    hpack_anon[hp_len++] = 17;
+    memcpy(hpack_anon + hp_len, "/h2-status?json=1", 17);
+    hp_len += 17;
+    hpack_anon[hp_len++] = 0x01; /* :authority */
+    hpack_anon[hp_len++] = 9;
+    memcpy(hpack_anon + hp_len, "127.0.0.1", 9);
+    hp_len += 9;
+
+    uint8_t hdr_s1[128];
+    she_http2_pack_frame_header(hdr_s1, (uint32_t)hp_len, SHE_H2_FRAME_HEADERS,
+                                SHE_H2_FLAG_END_STREAM | SHE_H2_FLAG_END_HEADERS, 1);
+    memcpy(hdr_s1 + 9, hpack_anon, hp_len);
+    she_buffer_append_string_len(con->read_buf, (const char *)hdr_s1, 9 + hp_len);
+    SHE_TEST_ASSERT(she_http2_process_buffer(srv, con) == 1, "HTTP/2 stream 1 anonymous /h2-status processed");
+    collect_chunkqueue_bytes(con->write_queue, out_buf, sizeof(out_buf), &out_len);
+    SHE_TEST_ASSERT(h2_find_first_frame_with_type((const uint8_t *)out_buf, out_len, SHE_H2_FRAME_HEADERS, 1, &fflags, &fpay, &fplen) > 0 &&
+                    fplen >= 5 && fpay[0] == 0x08 && fpay[1] == 3 && memcmp(fpay + 2, "401", 3) == 0,
+                    "HTTP/2 stream 1 anonymous /h2-status returns :status 401 via mod_auth");
+
+    /* Stream 3: GET /h2-status?json=1 with valid Basic Auth -> expects :status 200 (0x88) and JSON DATA */
+    she_chunkqueue_reset(con->write_queue);
+    const char *auth_val = "Basic aDJ1bml0Omgyc2VjcmV0cGFzczEy"; /* base64("h2unit:h2secretpass12") */
+    uint8_t hpack_auth[128];
+    size_t ha_len = 0;
+    hpack_auth[ha_len++] = 0x82;
+    hpack_auth[ha_len++] = 0x86;
+    hpack_auth[ha_len++] = 0x04;
+    hpack_auth[ha_len++] = 17;
+    memcpy(hpack_auth + ha_len, "/h2-status?json=1", 17);
+    ha_len += 17;
+    hpack_auth[ha_len++] = 0x01;
+    hpack_auth[ha_len++] = 9;
+    memcpy(hpack_auth + ha_len, "127.0.0.1", 9);
+    ha_len += 9;
+    hpack_auth[ha_len++] = 0x0F; /* 4-bit prefix: index 23 = authorization (15 + 8) */
+    hpack_auth[ha_len++] = 0x08;
+    hpack_auth[ha_len++] = (uint8_t)strlen(auth_val);
+    memcpy(hpack_auth + ha_len, auth_val, strlen(auth_val));
+    ha_len += strlen(auth_val);
+
+    uint8_t hdr_s3[256];
+    she_http2_pack_frame_header(hdr_s3, (uint32_t)ha_len, SHE_H2_FRAME_HEADERS,
+                                SHE_H2_FLAG_END_STREAM | SHE_H2_FLAG_END_HEADERS, 3);
+    memcpy(hdr_s3 + 9, hpack_auth, ha_len);
+    she_buffer_append_string_len(con->read_buf, (const char *)hdr_s3, 9 + ha_len);
+    SHE_TEST_ASSERT(she_http2_process_buffer(srv, con) == 1, "HTTP/2 stream 3 authenticated /h2-status processed");
+    collect_chunkqueue_bytes(con->write_queue, out_buf, sizeof(out_buf), &out_len);
+    SHE_TEST_ASSERT(h2_find_first_frame_with_type((const uint8_t *)out_buf, out_len, SHE_H2_FRAME_HEADERS, 3, &fflags, &fpay, &fplen) > 0 &&
+                    fplen >= 1 && fpay[0] == 0x88,
+                    "HTTP/2 stream 3 authenticated /h2-status encodes :status 200 (0x88)");
+    SHE_TEST_ASSERT(h2_find_first_frame_with_type((const uint8_t *)out_buf, out_len, SHE_H2_FRAME_DATA, 3, &fflags, &fpay, &fplen) > 0 &&
+                    (fflags & SHE_H2_FLAG_END_STREAM) != 0 && fplen > 20 &&
+                    memmem(fpay, fplen, "rfc9113-h2c-and-alpn-h2", 23) != NULL,
+                    "HTTP/2 stream 3 DATA frame delivers /h2-status JSON payload");
+
+    she_server_stats_t snap;
+    she_stats_snapshot(srv, &snap);
+    SHE_TEST_ASSERT(snap.h2_connections == 1 && snap.h2_streams >= 2 && snap.h2_frames_rx >= 4 && snap.h2_frames_tx >= 6,
+                    "shared-memory telemetry aggregates HTTP/2 connections, streams, and RX/TX frames");
+
+    she_http2_cleanup_connection(srv, con);
+    g_she_shared_stats = NULL;
+    she_connection_free(con);
+    she_security_free(srv->security);
+    she_plugins_cleanup(srv);
+    free(srv);
+}
+
 int main(void) {
     printf("Running SHE C11 Formal Verification & Unit Test Suite...\n");
     test_buffer_subsystem();
@@ -845,6 +1103,8 @@ int main(void) {
     test_ssl_configuration_validation();
     test_ipv6_addressing_and_host_validation();
     test_websocket_rfc6455_and_shared_stats();
+    test_fastcgi_protocol_and_cgi_parser();
+    test_http2_hpack_huffman_and_framing();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }

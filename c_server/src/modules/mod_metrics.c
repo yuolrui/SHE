@@ -64,6 +64,12 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 "  \"connections_active\": %u,\n"
                 "  \"requests_total\": %" PRIu64 ",\n"
                 "  \"proxy_requests_total\": %" PRIu64 ",\n"
+                "  \"fastcgi_requests_total\": %" PRIu64 ",\n"
+                "  \"fastcgi_errors_total\": %" PRIu64 ",\n"
+                "  \"http2_connections_total\": %" PRIu64 ",\n"
+                "  \"http2_streams_total\": %" PRIu64 ",\n"
+                "  \"http2_frames_rx_total\": %" PRIu64 ",\n"
+                "  \"http2_frames_tx_total\": %" PRIu64 ",\n"
                 "  \"websocket_handshakes_total\": %" PRIu64 ",\n"
                 "  \"websocket_active_sessions\": %u,\n"
                 "  \"websocket_frames_rx_total\": %" PRIu64 ",\n"
@@ -85,6 +91,9 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 g_metrics_scrapes, uptime, plugin_cnt,
                 snap.total_connections, snap.active_connections,
                 snap.total_requests, snap.requests_proxied,
+                snap.fcgi_requests, snap.fcgi_errors,
+                snap.h2_connections, snap.h2_streams,
+                snap.h2_frames_rx, snap.h2_frames_tx,
                 snap.ws_handshakes, snap.ws_active_sessions,
                 snap.ws_frames_rx, snap.ws_frames_tx,
                 snap.bytes_read, snap.bytes_written,
@@ -117,6 +126,24 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 "# HELP she_proxy_requests_total Cumulative reverse proxy requests forwarded\n"
                 "# TYPE she_proxy_requests_total counter\n"
                 "she_proxy_requests_total %" PRIu64 "\n"
+                "# HELP she_fastcgi_requests_total Cumulative FastCGI 1.0 upstream requests dispatched\n"
+                "# TYPE she_fastcgi_requests_total counter\n"
+                "she_fastcgi_requests_total %" PRIu64 "\n"
+                "# HELP she_fastcgi_errors_total Cumulative FastCGI 1.0 upstream failures or timeouts\n"
+                "# TYPE she_fastcgi_errors_total counter\n"
+                "she_fastcgi_errors_total %" PRIu64 "\n"
+                "# HELP she_http2_connections_total Cumulative HTTP/2 (h2c / ALPN h2) upgraded connections\n"
+                "# TYPE she_http2_connections_total counter\n"
+                "she_http2_connections_total %" PRIu64 "\n"
+                "# HELP she_http2_streams_total Cumulative HTTP/2 multiplexed streams dispatched\n"
+                "# TYPE she_http2_streams_total counter\n"
+                "she_http2_streams_total %" PRIu64 "\n"
+                "# HELP she_http2_frames_rx_total Cumulative inbound HTTP/2 binary frames decoded\n"
+                "# TYPE she_http2_frames_rx_total counter\n"
+                "she_http2_frames_rx_total %" PRIu64 "\n"
+                "# HELP she_http2_frames_tx_total Cumulative outbound HTTP/2 binary frames transmitted\n"
+                "# TYPE she_http2_frames_tx_total counter\n"
+                "she_http2_frames_tx_total %" PRIu64 "\n"
                 "# HELP she_websocket_handshakes_total Cumulative RFC 6455 WebSocket upgrades\n"
                 "# TYPE she_websocket_handshakes_total counter\n"
                 "she_websocket_handshakes_total %" PRIu64 "\n"
@@ -154,6 +181,9 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 uptime, snap.active_workers, snap.worker_restarts, plugin_cnt,
                 snap.total_connections, snap.active_connections,
                 snap.total_requests, snap.requests_proxied,
+                snap.fcgi_requests, snap.fcgi_errors,
+                snap.h2_connections, snap.h2_streams,
+                snap.h2_frames_rx, snap.h2_frames_tx,
                 snap.ws_handshakes, snap.ws_active_sessions,
                 snap.ws_frames_rx, snap.ws_frames_tx,
                 snap.bytes_read, snap.bytes_written,

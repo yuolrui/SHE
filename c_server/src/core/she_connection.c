@@ -5,7 +5,9 @@
 #include "modules/she_plugin.h"
 #include "modules/mod_deflate.h"
 #include "modules/mod_proxy.h"
+#include "modules/mod_fastcgi.h"
 #include "modules/mod_websocket.h"
+#include "modules/mod_http2.h"
 #include "security/she_security.h"
 #include <stdlib.h>
 #include <unistd.h>
@@ -69,8 +71,11 @@ she_connection_t *she_connection_init(int client_fd, const struct sockaddr_stora
     con->is_tls = 0;
     con->tls_handshake_done = 0;
     con->proxy_ctx = NULL;
+    con->fcgi_ctx = NULL;
     con->is_websocket = 0;
     con->ws_handshake_logged = 0;
+    con->is_http2 = 0;
+    con->h2_ctx = NULL;
     con->bytes_sent = 0;
     
     con->next = NULL;
@@ -81,12 +86,15 @@ she_connection_t *she_connection_init(int client_fd, const struct sockaddr_stora
 
 void she_connection_reset(she_connection_t *con) {
     if (!con) return;
+    if (con->fcgi_ctx) she_fastcgi_cleanup_connection(NULL, con);
+    if (con->h2_ctx) she_http2_cleanup_connection(NULL, con);
     she_buffer_reset(con->read_buf);
     if (con->request_body) she_buffer_reset(con->request_body);
     con->headers_parsed = 0;
     con->body_bytes_remaining = 0;
     con->is_websocket = 0;
     con->ws_handshake_logged = 0;
+    con->is_http2 = 0;
     she_http_request_reset(&con->request);
     con->http_status = 0;
     she_buffer_reset(con->response_headers);
@@ -114,6 +122,12 @@ void she_connection_free(she_connection_t *con) {
     if (!con) return;
     if (con->proxy_ctx) {
         she_proxy_cleanup_connection(NULL, con);
+    }
+    if (con->fcgi_ctx) {
+        she_fastcgi_cleanup_connection(NULL, con);
+    }
+    if (con->h2_ctx) {
+        she_http2_cleanup_connection(NULL, con);
     }
     if (con->ssl) {
         SSL_shutdown(con->ssl);
@@ -240,6 +254,332 @@ void she_generate_error_response(she_server_t *srv, she_connection_t *con, int s
     }
 }
 
+int she_connection_run_security_checks(she_server_t *srv, she_connection_t *con) {
+    if (!srv || !con) return -1;
+
+    /* 1. Security Check: Token-bucket IP Rate Limiting */
+    if (srv->security && !she_security_check_rate_limit(srv->security, con->client_ip)) {
+        she_generate_error_response(srv, con, 429);
+        she_update_stats_status(srv, 429);
+        she_stats_inc_rate_block(srv);
+        con->keep_alive = 0;
+        return -1;
+    }
+
+    /* 2. Security Check: Host Header Validation */
+    if (srv->security && !she_security_validate_host(srv->security, she_buffer_cstr(con->request.host))) {
+        she_generate_error_response(srv, con, 400);
+        she_update_stats_status(srv, 400);
+        she_stats_inc_host_rejection(srv);
+        con->keep_alive = 0;
+        return -1;
+    }
+
+    /* 3. Security Check: Request Smuggling Check */
+    if (srv->security && she_security_check_smuggling(con) < 0) {
+        she_generate_error_response(srv, con, 400);
+        she_update_stats_status(srv, 400);
+        con->keep_alive = 0;
+        return -1;
+    }
+
+    /* 4. Security Check: Path Traversal / Illegal characters */
+    if (!she_security_validate_uri(she_buffer_cstr(con->request.uri_raw))) {
+        she_generate_error_response(srv, con, 403);
+        she_update_stats_status(srv, 403);
+        con->keep_alive = 0;
+        return -1;
+    }
+
+    if (con->request.content_length > SHE_MAX_REQUEST_BODY_BYTES) {
+        she_generate_error_response(srv, con, 413);
+        con->keep_alive = 0;
+        return -1;
+    }
+
+    return 0;
+}
+
+int she_connection_serve_static_response(she_server_t *srv, she_connection_t *con) {
+    if (!srv || !con) return -1;
+
+    if (con->request.method != SHE_HTTP_METHOD_GET &&
+        con->request.method != SHE_HTTP_METHOD_HEAD) {
+        con->keep_alive = 0;
+        she_generate_error_response(srv, con, 405);
+        she_update_stats_status(srv, 405);
+        con->state = SHE_CON_STATE_RESPONSE_START;
+        return 0;
+    }
+
+    /* Determine effective document root (vhost override or global) */
+    const char *docroot = srv->config.document_root;
+    if (!she_buffer_is_empty(con->request.vhost_docroot)) {
+        docroot = she_buffer_cstr(con->request.vhost_docroot);
+    }
+
+    const char *uri_path = she_buffer_cstr(con->request.uri_path);
+    char full_path[2048];
+    snprintf(full_path, sizeof(full_path), "%s%s", docroot, uri_path ? uri_path : "/");
+
+    struct stat st;
+    if (stat(full_path, &st) != 0) {
+        she_generate_error_response(srv, con, 404);
+        she_update_stats_status(srv, 404);
+        con->state = SHE_CON_STATE_RESPONSE_START;
+        return 0;
+    }
+
+    /* Directory index resolution */
+    if (S_ISDIR(st.st_mode)) {
+        char index_path[2048];
+        size_t path_len = strlen(full_path);
+        if (path_len + 16 >= sizeof(index_path)) {
+            she_generate_error_response(srv, con, 414);
+            con->state = SHE_CON_STATE_RESPONSE_START;
+            return 0;
+        }
+        memcpy(index_path, full_path, path_len);
+        if (path_len > 0 && index_path[path_len - 1] == '/') {
+            memcpy(index_path + path_len, "index.html", 11);
+        } else {
+            memcpy(index_path + path_len, "/index.html", 12);
+        }
+
+        if (stat(index_path, &st) == 0 && S_ISREG(st.st_mode)) {
+            snprintf(full_path, sizeof(full_path), "%s", index_path);
+        } else {
+            she_generate_error_response(srv, con, 403);
+            she_update_stats_status(srv, 403);
+            con->state = SHE_CON_STATE_RESPONSE_START;
+            return 0;
+        }
+    }
+
+    if (!S_ISREG(st.st_mode)) {
+        she_generate_error_response(srv, con, 403);
+        she_update_stats_status(srv, 403);
+        con->state = SHE_CON_STATE_RESPONSE_START;
+        return 0;
+    }
+
+    /* If-Modified-Since cache revalidation */
+    if (!she_buffer_is_empty(con->request.if_modified_since)) {
+        time_t if_mod = she_parse_http_date(she_buffer_cstr(con->request.if_modified_since));
+        if (if_mod > 0 && st.st_mtime <= if_mod) {
+            con->http_status = 304;
+            she_update_stats_status(srv, 304);
+            she_buffer_reset(con->response_headers);
+            she_chunkqueue_reset(con->write_queue);
+
+            char date_buf[64];
+            she_get_http_date(time(NULL), date_buf, sizeof(date_buf));
+
+            she_buffer_append_printf(con->response_headers,
+                "HTTP/1.1 304 Not Modified\r\n"
+                "Date: %s\r\n"
+                "Server: %s\r\n",
+                date_buf,
+                srv->config.server_tag);
+
+            if (srv->security) {
+                she_security_append_headers(srv->security, con);
+            }
+
+            she_buffer_append_printf(con->response_headers,
+                "Connection: %s\r\n\r\n",
+                con->keep_alive ? "keep-alive" : "close");
+
+            she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
+            con->state = SHE_CON_STATE_RESPONSE_START;
+            return 0;
+        }
+    }
+
+    int file_fd = open(full_path, O_RDONLY);
+    if (file_fd < 0) {
+        she_generate_error_response(srv, con, 403);
+        she_update_stats_status(srv, 403);
+        con->state = SHE_CON_STATE_RESPONSE_START;
+        return 0;
+    }
+
+    /* HTTP Range request handling */
+    off_t file_size = st.st_size;
+    off_t range_start = 0;
+    off_t range_len = file_size;
+    int is_range = 0;
+
+    if (con->request.has_range) {
+        int range_bad = con->request.invalid_range || file_size <= 0;
+        if (!range_bad && con->request.range_start >= 0) {
+            range_start = con->request.range_start;
+            if (range_start >= file_size) {
+                range_bad = 1;
+            } else if (con->request.range_end >= 0) {
+                if (con->request.range_end < range_start) {
+                    range_bad = 1;
+                } else {
+                    off_t eff_end = (con->request.range_end < file_size)
+                                    ? con->request.range_end
+                                    : (file_size - 1);
+                    range_len = eff_end - range_start + 1;
+                }
+            } else {
+                range_len = file_size - range_start;
+            }
+        } else if (!range_bad) {
+            if (con->request.range_end <= 0) {
+                range_bad = 1;
+            } else {
+                range_len = con->request.range_end;
+                if (range_len > file_size) range_len = file_size;
+                range_start = file_size - range_len;
+            }
+        }
+
+        if (range_bad || range_len <= 0) {
+            close(file_fd);
+            she_generate_error_response(srv, con, 416);
+            she_update_stats_status(srv, 416);
+            con->state = SHE_CON_STATE_RESPONSE_START;
+            return 0;
+        }
+        is_range = 1;
+    }
+
+    int status_code = is_range ? 206 : 200;
+    con->http_status = status_code;
+    she_update_stats_status(srv, status_code);
+
+    she_buffer_reset(con->response_headers);
+    she_chunkqueue_reset(con->write_queue);
+
+    char cur_date[64], mod_date[64];
+    she_get_http_date(time(NULL), cur_date, sizeof(cur_date));
+    she_get_http_date(st.st_mtime, mod_date, sizeof(mod_date));
+    const char *mime = she_mime_type_get(full_path);
+
+    /* Dynamic Gzip Compression (mod_deflate) */
+    const char *accept_encoding = she_http_request_get_header(&con->request, "Accept-Encoding");
+    int client_supports_gzip = (accept_encoding && strstr(accept_encoding, "gzip") != NULL);
+    int is_compressible = (srv->config.deflate_enabled && she_deflate_is_compressible_mime(mime));
+    int min_size = srv->config.deflate_min_size > 0 ? srv->config.deflate_min_size : 128;
+    int should_compress = (!is_range && client_supports_gzip && is_compressible &&
+                           file_size >= min_size && file_size <= 8 * 1024 * 1024);
+
+    if (should_compress) {
+        char *raw_buf = (char *)malloc((size_t)file_size);
+        if (raw_buf) {
+            ssize_t rd = pread(file_fd, raw_buf, (size_t)file_size, 0);
+            close(file_fd);
+            file_fd = -1;
+            if (rd == file_size) {
+                char *gz_data = NULL;
+                size_t gz_len = 0;
+                if (she_deflate_compress_gzip(raw_buf, (size_t)file_size, &gz_data, &gz_len) == 0 && gz_len < (size_t)file_size) {
+                    free(raw_buf);
+                    she_stats_inc_compressed(srv, (uint64_t)(file_size - (off_t)gz_len));
+
+                    she_buffer_append_printf(con->response_headers,
+                        "HTTP/1.1 200 OK\r\n"
+                        "Date: %s\r\n"
+                        "Server: %s\r\n"
+                        "Content-Type: %s\r\n"
+                        "Content-Encoding: gzip\r\n"
+                        "Vary: Accept-Encoding\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Last-Modified: %s\r\n"
+                        "Accept-Ranges: bytes\r\n",
+                        cur_date,
+                        srv->config.server_tag,
+                        mime,
+                        gz_len,
+                        mod_date);
+
+                    if (srv->security) {
+                        she_security_append_headers(srv->security, con);
+                    }
+
+                    she_buffer_append_printf(con->response_headers,
+                        "Connection: %s\r\n\r\n",
+                        con->keep_alive ? "keep-alive" : "close");
+
+                    she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
+                    if (con->request.method != SHE_HTTP_METHOD_HEAD) {
+                        she_chunkqueue_append_mem(con->write_queue, gz_data, gz_len);
+                    }
+                    free(gz_data);
+                    con->state = SHE_CON_STATE_RESPONSE_START;
+                    return 0;
+                }
+                if (gz_data) free(gz_data);
+            }
+            free(raw_buf);
+            file_fd = open(full_path, O_RDONLY);
+            if (file_fd < 0) {
+                she_generate_error_response(srv, con, 403);
+                she_update_stats_status(srv, 403);
+                con->state = SHE_CON_STATE_RESPONSE_START;
+                return 0;
+            }
+        }
+    }
+
+    if (is_range) {
+        she_buffer_append_printf(con->response_headers,
+            "HTTP/1.1 206 Partial Content\r\n"
+            "Date: %s\r\n"
+            "Server: %s\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Length: %lld\r\n"
+            "Content-Range: bytes %lld-%lld/%lld\r\n"
+            "Last-Modified: %s\r\n"
+            "Accept-Ranges: bytes\r\n",
+            cur_date,
+            srv->config.server_tag,
+            mime,
+            (long long)range_len,
+            (long long)range_start,
+            (long long)(range_start + range_len - 1),
+            (long long)file_size,
+            mod_date);
+    } else {
+        she_buffer_append_printf(con->response_headers,
+            "HTTP/1.1 200 OK\r\n"
+            "Date: %s\r\n"
+            "Server: %s\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Length: %lld\r\n"
+            "Last-Modified: %s\r\n"
+            "Accept-Ranges: bytes\r\n",
+            cur_date,
+            srv->config.server_tag,
+            mime,
+            (long long)file_size,
+            mod_date);
+    }
+
+    if (srv->security) {
+        she_security_append_headers(srv->security, con);
+    }
+
+    she_buffer_append_printf(con->response_headers,
+        "Connection: %s\r\n\r\n",
+        con->keep_alive ? "keep-alive" : "close");
+
+    she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
+
+    if (con->request.method != SHE_HTTP_METHOD_HEAD) {
+        she_chunkqueue_append_file(con->write_queue, file_fd, range_start, range_len);
+    } else {
+        close(file_fd);
+    }
+
+    con->state = SHE_CON_STATE_RESPONSE_START;
+    return 0;
+}
+
 int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
     int done = 0;
     
@@ -252,6 +592,19 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     int rc = SSL_accept(con->ssl);
                     if (rc == 1) {
                         con->tls_handshake_done = 1;
+                        const unsigned char *alpn = NULL;
+                        unsigned int alpn_len = 0;
+                        SSL_get0_alpn_selected(con->ssl, &alpn, &alpn_len);
+                        if (srv->config.http2_enabled && alpn && alpn_len == 2 && memcmp(alpn, "h2", 2) == 0) {
+                            if (she_http2_upgrade_connection(srv, con) == 0) {
+                                con->state = SHE_CON_STATE_READ;
+                                if (she_buffer_is_empty(con->read_buf) && SSL_pending(con->ssl) == 0) {
+                                    she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
+                                    done = 1;
+                                }
+                                break;
+                            }
+                        }
                         con->state = SHE_CON_STATE_REQUEST_START;
                     } else {
                         int err = SSL_get_error(con->ssl, rc);
@@ -287,7 +640,7 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                 int want_write_on_read = 0;
                 int eof_on_read = 0;
                 int was_empty = she_buffer_is_empty(con->read_buf);
-                int need_socket_read = con->is_websocket || was_empty ||
+                int need_socket_read = con->is_websocket || con->is_http2 || was_empty ||
                                        !con->headers_parsed ||
                                        (con->headers_parsed && (off_t)she_buffer_len(con->read_buf) < con->body_bytes_remaining);
                 if (need_socket_read) {
@@ -321,7 +674,7 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                         }
                         she_buffer_append_string_len(con->read_buf, buf, (size_t)bytes);
                     } else if (bytes == 0) {
-                        if (con->is_websocket) {
+                        if (con->is_websocket || con->is_http2) {
                             if (she_buffer_is_empty(con->read_buf)) {
                                 con->state = SHE_CON_STATE_CLOSE;
                                 break;
@@ -338,7 +691,7 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                         }
                     } else {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                            if (con->is_websocket && she_buffer_is_empty(con->read_buf)) {
+                            if ((con->is_websocket || con->is_http2) && she_buffer_is_empty(con->read_buf)) {
                                 she_fdevent_event_set(srv->ev, con->fd,
                                                       want_write_on_read ? SHE_FDEVENT_OUT : SHE_FDEVENT_IN);
                                 done = 1;
@@ -387,6 +740,51 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     break;
                 }
 
+                if (!con->is_http2 && !con->is_websocket && !con->headers_parsed &&
+                    con->request_count == 0 && !con->is_tls && srv->config.http2_enabled) {
+                    size_t avail = she_buffer_len(con->read_buf);
+                    const char *rbuf = she_buffer_cstr(con->read_buf);
+                    if (avail > 0 && avail < SHE_H2_PREFACE_LEN &&
+                        memcmp(rbuf, SHE_H2_PREFACE, avail) == 0) {
+                        if (eof_on_read) {
+                            con->state = SHE_CON_STATE_CLOSE;
+                        } else {
+                            she_fdevent_event_set(srv->ev, con->fd,
+                                                  want_write_on_read ? SHE_FDEVENT_OUT : SHE_FDEVENT_IN);
+                            done = 1;
+                        }
+                        break;
+                    }
+                    if (avail >= SHE_H2_PREFACE_LEN &&
+                        memcmp(rbuf, SHE_H2_PREFACE, SHE_H2_PREFACE_LEN) == 0) {
+                        if (she_http2_upgrade_connection(srv, con) != 0) {
+                            con->state = SHE_CON_STATE_ERROR;
+                            break;
+                        }
+                    }
+                }
+
+                if (con->is_http2) {
+                    int h2_rc = she_http2_process_buffer(srv, con);
+                    if (h2_rc > 0) {
+                        con->state = SHE_CON_STATE_RESPONSE_START;
+                    } else if (h2_rc < 0) {
+                        if (!she_chunkqueue_is_empty(con->write_queue)) {
+                            con->keep_alive = 0;
+                            con->state = SHE_CON_STATE_RESPONSE_START;
+                        } else {
+                            con->state = SHE_CON_STATE_CLOSE;
+                        }
+                    } else if (eof_on_read) {
+                        con->state = SHE_CON_STATE_CLOSE;
+                    } else {
+                        she_fdevent_event_set(srv->ev, con->fd,
+                                              want_write_on_read ? SHE_FDEVENT_OUT : SHE_FDEVENT_IN);
+                        done = 1;
+                    }
+                    break;
+                }
+
                 if (!con->headers_parsed) {
                     size_t header_len = 0;
                     int parse_res = she_http_request_parse(&con->request,
@@ -399,73 +797,30 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                         con->keep_alive = con->request.keep_alive &&
                                           (con->request_count < con->keep_alive_max_requests);
 
-                        /* 1. Security Check: Token-bucket IP Rate Limiting */
-                        if (srv->security && !she_security_check_rate_limit(srv->security, con->client_ip)) {
-                            she_buffer_consume(con->read_buf, header_len);
-                            she_generate_error_response(srv, con, 429);
-                            she_update_stats_status(srv, 429);
-                            she_stats_inc_rate_block(srv);
-                            con->keep_alive = 0;
-                            con->state = SHE_CON_STATE_WRITE;
-                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                            break;
-                        }
-
-                        /* 2. Security Check: Host Header Validation */
-                        if (srv->security && !she_security_validate_host(srv->security, she_buffer_cstr(con->request.host))) {
-                            she_buffer_consume(con->read_buf, header_len);
-                            she_generate_error_response(srv, con, 400);
-                            she_update_stats_status(srv, 400);
-                            she_stats_inc_host_rejection(srv);
-                            con->keep_alive = 0;
-                            con->state = SHE_CON_STATE_WRITE;
-                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                            break;
-                        }
-
-                        /* 3. Security Check: Request Smuggling Check */
-                        if (srv->security && she_security_check_smuggling(con) < 0) {
-                            she_buffer_consume(con->read_buf, header_len);
-                            she_generate_error_response(srv, con, 400);
-                            she_update_stats_status(srv, 400);
-                            con->keep_alive = 0;
-                            con->state = SHE_CON_STATE_WRITE;
-                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                            break;
-                        }
-
-                        /* 4. Security Check: Path Traversal / Illegal characters */
-                        if (!she_security_validate_uri(she_buffer_cstr(con->request.uri_raw))) {
-                            she_buffer_consume(con->read_buf, header_len);
-                            she_generate_error_response(srv, con, 403);
-                            she_update_stats_status(srv, 403);
-                            con->keep_alive = 0;
-                            con->state = SHE_CON_STATE_WRITE;
-                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                            break;
-                        }
-
-                        if (con->request.content_length > SHE_MAX_REQUEST_BODY_BYTES) {
-                            she_buffer_consume(con->read_buf, header_len);
-                            she_generate_error_response(srv, con, 413);
-                            con->keep_alive = 0;
-                            con->state = SHE_CON_STATE_WRITE;
-                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                            break;
-                        }
-
                         she_buffer_consume(con->read_buf, header_len);
+                        if (she_connection_run_security_checks(srv, con) != 0) {
+                            con->state = SHE_CON_STATE_WRITE;
+                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
+                            break;
+                        }
+
                         con->headers_parsed = 1;
 
                         if (con->request.content_length > 0) {
                             const char *uri_path = she_buffer_cstr(con->request.uri_path);
                             const char *p_prefix = (srv->config.proxy_path[0] != '\0') ? srv->config.proxy_path : "/proxy";
                             size_t p_len = strlen(p_prefix);
-                            int wants_body = srv->config.proxy_enabled && uri_path &&
-                                             ((strncmp(uri_path, p_prefix, p_len) == 0 &&
-                                               (uri_path[p_len] == '\0' || uri_path[p_len] == '/')) ||
-                                              (strncmp(uri_path, "/upstream", 9) == 0 &&
-                                               (uri_path[9] == '\0' || uri_path[9] == '/')));
+                            int wants_proxy = srv->config.proxy_enabled && uri_path &&
+                                              ((strncmp(uri_path, p_prefix, p_len) == 0 &&
+                                                (uri_path[p_len] == '\0' || uri_path[p_len] == '/')) ||
+                                               (strncmp(uri_path, "/upstream", 9) == 0 &&
+                                                (uri_path[9] == '\0' || uri_path[9] == '/')));
+                            const char *f_prefix = (srv->config.fastcgi_path[0] != '\0') ? srv->config.fastcgi_path : "/fastcgi";
+                            size_t f_len = strlen(f_prefix);
+                            int wants_fcgi = srv->config.fastcgi_enabled && srv->config.fastcgi_backend[0] != '\0' && uri_path &&
+                                             strncmp(uri_path, f_prefix, f_len) == 0 &&
+                                             (uri_path[f_len] == '\0' || uri_path[f_len] == '/');
+                            int wants_body = wants_proxy || wants_fcgi;
 
                             size_t avail = she_buffer_len(con->read_buf);
                             size_t need = (size_t)con->request.content_length;
@@ -557,7 +912,7 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                 /* SHE Plugin Pipeline: Subrequest Start (mod_auth, mod_status, mod_proxy, mod_fastcgi, etc.) */
                 she_handler_t hook_res = she_plugins_call_handle_subrequest_start(srv, con);
                 if (hook_res == SHE_HANDLER_FINISHED) {
-                    if (con->proxy_ctx) {
+                    if (con->proxy_ctx || con->fcgi_ctx) {
                         done = 1;
                     }
                     break;
@@ -567,277 +922,8 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     con->state = SHE_CON_STATE_RESPONSE_START;
                     break;
                 }
-                
-                if (con->request.method != SHE_HTTP_METHOD_GET && 
-                    con->request.method != SHE_HTTP_METHOD_HEAD) {
-                    con->keep_alive = 0;
-                    she_generate_error_response(srv, con, 405);
-                    she_update_stats_status(srv, 405);
-                    con->state = SHE_CON_STATE_RESPONSE_START;
-                    break;
-                }
-                
-                /* Determine effective document root (vhost override or global) */
-                const char *docroot = srv->config.document_root;
-                if (!she_buffer_is_empty(con->request.vhost_docroot)) {
-                    docroot = she_buffer_cstr(con->request.vhost_docroot);
-                }
-                
-                const char *uri_path = she_buffer_cstr(con->request.uri_path);
-                char full_path[2048];
-                snprintf(full_path, sizeof(full_path), "%s%s", docroot, uri_path);
-                
-                struct stat st;
-                if (stat(full_path, &st) != 0) {
-                    she_generate_error_response(srv, con, 404);
-                    she_update_stats_status(srv, 404);
-                    con->state = SHE_CON_STATE_RESPONSE_START;
-                    break;
-                }
-                
-                /* Directory index resolution */
-                if (S_ISDIR(st.st_mode)) {
-                    char index_path[2048];
-                    size_t path_len = strlen(full_path);
-                    if (path_len + 16 >= sizeof(index_path)) {
-                        she_generate_error_response(srv, con, 414);
-                        con->state = SHE_CON_STATE_RESPONSE_START;
-                        break;
-                    }
-                    memcpy(index_path, full_path, path_len);
-                    if (path_len > 0 && index_path[path_len - 1] == '/') {
-                        memcpy(index_path + path_len, "index.html", 11);
-                    } else {
-                        memcpy(index_path + path_len, "/index.html", 12);
-                    }
-                    
-                    if (stat(index_path, &st) == 0 && S_ISREG(st.st_mode)) {
-                        snprintf(full_path, sizeof(full_path), "%s", index_path);
-                    } else {
-                        she_generate_error_response(srv, con, 403);
-                        she_update_stats_status(srv, 403);
-                        con->state = SHE_CON_STATE_RESPONSE_START;
-                        break;
-                    }
-                }
-                
-                if (!S_ISREG(st.st_mode)) {
-                    she_generate_error_response(srv, con, 403);
-                    she_update_stats_status(srv, 403);
-                    con->state = SHE_CON_STATE_RESPONSE_START;
-                    break;
-                }
-                
-                /* If-Modified-Since cache revalidation */
-                if (!she_buffer_is_empty(con->request.if_modified_since)) {
-                    time_t if_mod = she_parse_http_date(she_buffer_cstr(con->request.if_modified_since));
-                    if (if_mod > 0 && st.st_mtime <= if_mod) {
-                        con->http_status = 304;
-                        she_update_stats_status(srv, 304);
-                        she_buffer_reset(con->response_headers);
-                        she_chunkqueue_reset(con->write_queue);
-                        
-                        char date_buf[64];
-                        she_get_http_date(time(NULL), date_buf, sizeof(date_buf));
-                        
-                        she_buffer_append_printf(con->response_headers,
-                            "HTTP/1.1 304 Not Modified\r\n"
-                            "Date: %s\r\n"
-                            "Server: %s\r\n",
-                            date_buf,
-                            srv->config.server_tag);
-                            
-                        if (srv->security) {
-                            she_security_append_headers(srv->security, con);
-                        }
-                        
-                        she_buffer_append_printf(con->response_headers,
-                            "Connection: %s\r\n\r\n",
-                            con->keep_alive ? "keep-alive" : "close");
-                            
-                        she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
-                        con->state = SHE_CON_STATE_WRITE;
-                        she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_OUT);
-                        break;
-                    }
-                }
-                
-                int file_fd = open(full_path, O_RDONLY);
-                if (file_fd < 0) {
-                    she_generate_error_response(srv, con, 403);
-                    she_update_stats_status(srv, 403);
-                    con->state = SHE_CON_STATE_RESPONSE_START;
-                    break;
-                }
-                
-                /* HTTP Range request handling */
-                off_t file_size = st.st_size;
-                off_t range_start = 0;
-                off_t range_len = file_size;
-                int is_range = 0;
-                
-                if (con->request.has_range) {
-                    int range_bad = con->request.invalid_range || file_size <= 0;
-                    if (!range_bad && con->request.range_start >= 0) {
-                        range_start = con->request.range_start;
-                        if (range_start >= file_size) {
-                            range_bad = 1;
-                        } else if (con->request.range_end >= 0) {
-                            if (con->request.range_end < range_start) {
-                                range_bad = 1;
-                            } else {
-                                off_t eff_end = (con->request.range_end < file_size)
-                                                ? con->request.range_end
-                                                : (file_size - 1);
-                                range_len = eff_end - range_start + 1;
-                            }
-                        } else {
-                            range_len = file_size - range_start;
-                        }
-                    } else if (!range_bad) {
-                        if (con->request.range_end <= 0) {
-                            range_bad = 1;
-                        } else {
-                            range_len = con->request.range_end;
-                            if (range_len > file_size) range_len = file_size;
-                            range_start = file_size - range_len;
-                        }
-                    }
 
-                    if (range_bad || range_len <= 0) {
-                        close(file_fd);
-                        she_generate_error_response(srv, con, 416);
-                        she_update_stats_status(srv, 416);
-                        con->state = SHE_CON_STATE_RESPONSE_START;
-                        break;
-                    }
-                    is_range = 1;
-                }
-                
-                int status_code = is_range ? 206 : 200;
-                con->http_status = status_code;
-                she_update_stats_status(srv, status_code);
-                
-                she_buffer_reset(con->response_headers);
-                she_chunkqueue_reset(con->write_queue);
-                
-                char cur_date[64], mod_date[64];
-                she_get_http_date(time(NULL), cur_date, sizeof(cur_date));
-                she_get_http_date(st.st_mtime, mod_date, sizeof(mod_date));
-                const char *mime = she_mime_type_get(full_path);
-                
-                /* Phase 4: Dynamic Gzip Compression (mod_deflate) */
-                const char *accept_encoding = she_http_request_get_header(&con->request, "Accept-Encoding");
-                int client_supports_gzip = (accept_encoding && strstr(accept_encoding, "gzip") != NULL);
-                int is_compressible = (srv->config.deflate_enabled && she_deflate_is_compressible_mime(mime));
-                int min_size = srv->config.deflate_min_size > 0 ? srv->config.deflate_min_size : 128;
-                int should_compress = (!is_range && client_supports_gzip && is_compressible && 
-                                       file_size >= min_size && file_size <= 8 * 1024 * 1024);
-                
-                if (should_compress) {
-                    char *raw_buf = (char *)malloc((size_t)file_size);
-                    if (raw_buf) {
-                        ssize_t rd = pread(file_fd, raw_buf, (size_t)file_size, 0);
-                        close(file_fd);
-                        file_fd = -1;
-                        if (rd == file_size) {
-                            char *gz_data = NULL;
-                            size_t gz_len = 0;
-                            if (she_deflate_compress_gzip(raw_buf, (size_t)file_size, &gz_data, &gz_len) == 0 && gz_len < (size_t)file_size) {
-                                free(raw_buf);
-                                she_stats_inc_compressed(srv, (uint64_t)(file_size - (off_t)gz_len));
-                                
-                                she_buffer_append_printf(con->response_headers,
-                                    "HTTP/1.1 200 OK\r\n"
-                                    "Date: %s\r\n"
-                                    "Server: %s\r\n"
-                                    "Content-Type: %s\r\n"
-                                    "Content-Encoding: gzip\r\n"
-                                    "Vary: Accept-Encoding\r\n"
-                                    "Content-Length: %zu\r\n"
-                                    "Last-Modified: %s\r\n"
-                                    "Accept-Ranges: bytes\r\n",
-                                    cur_date,
-                                    srv->config.server_tag,
-                                    mime,
-                                    gz_len,
-                                    mod_date);
-                                    
-                                if (srv->security) {
-                                    she_security_append_headers(srv->security, con);
-                                }
-                                
-                                she_buffer_append_printf(con->response_headers,
-                                    "Connection: %s\r\n\r\n",
-                                    con->keep_alive ? "keep-alive" : "close");
-                                    
-                                she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
-                                if (con->request.method != SHE_HTTP_METHOD_HEAD) {
-                                    she_chunkqueue_append_mem(con->write_queue, gz_data, gz_len);
-                                }
-                                free(gz_data);
-                                con->state = SHE_CON_STATE_RESPONSE_START;
-                                break;
-                            }
-                            if (gz_data) free(gz_data);
-                        }
-                        free(raw_buf);
-                        file_fd = open(full_path, O_RDONLY);
-                    }
-                }
-                
-                if (is_range) {
-                    she_buffer_append_printf(con->response_headers,
-                        "HTTP/1.1 206 Partial Content\r\n"
-                        "Date: %s\r\n"
-                        "Server: %s\r\n"
-                        "Content-Type: %s\r\n"
-                        "Content-Length: %lld\r\n"
-                        "Content-Range: bytes %lld-%lld/%lld\r\n"
-                        "Last-Modified: %s\r\n"
-                        "Accept-Ranges: bytes\r\n",
-                        cur_date,
-                        srv->config.server_tag,
-                        mime,
-                        (long long)range_len,
-                        (long long)range_start,
-                        (long long)(range_start + range_len - 1),
-                        (long long)file_size,
-                        mod_date);
-                } else {
-                    she_buffer_append_printf(con->response_headers,
-                        "HTTP/1.1 200 OK\r\n"
-                        "Date: %s\r\n"
-                        "Server: %s\r\n"
-                        "Content-Type: %s\r\n"
-                        "Content-Length: %lld\r\n"
-                        "Last-Modified: %s\r\n"
-                        "Accept-Ranges: bytes\r\n",
-                        cur_date,
-                        srv->config.server_tag,
-                        mime,
-                        (long long)file_size,
-                        mod_date);
-                }
-                
-                /* Inject SHE security headers */
-                if (srv->security) {
-                    she_security_append_headers(srv->security, con);
-                }
-                
-                she_buffer_append_printf(con->response_headers,
-                    "Connection: %s\r\n\r\n",
-                    con->keep_alive ? "keep-alive" : "close");
-                
-                she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
-                
-                if (con->request.method != SHE_HTTP_METHOD_HEAD) {
-                    she_chunkqueue_append_file(con->write_queue, file_fd, range_start, range_len);
-                } else {
-                    close(file_fd);
-                }
-                
-                con->state = SHE_CON_STATE_RESPONSE_START;
+                she_connection_serve_static_response(srv, con);
                 break;
             }
             
@@ -873,6 +959,19 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
             }
             
             case SHE_CON_STATE_RESPONSE_END: {
+                if (con->is_http2) {
+                    if (con->keep_alive) {
+                        con->state = SHE_CON_STATE_READ;
+                        if (she_buffer_is_empty(con->read_buf) && (!con->ssl || SSL_pending(con->ssl) == 0)) {
+                            she_fdevent_event_set(srv->ev, con->fd, SHE_FDEVENT_IN);
+                            done = 1;
+                        }
+                    } else {
+                        con->state = SHE_CON_STATE_CLOSE;
+                    }
+                    break;
+                }
+
                 if (!con->is_websocket || !con->ws_handshake_logged) {
                     she_plugins_call_handle_response_done(srv, con);
                     if (con->is_websocket) {
@@ -903,7 +1002,9 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
             
             case SHE_CON_STATE_ERROR:
             case SHE_CON_STATE_CLOSE: {
-                she_plugins_call_handle_response_done(srv, con);
+                if (!con->is_http2) {
+                    she_plugins_call_handle_response_done(srv, con);
+                }
                 she_server_close_connection(srv, con);
                 done = 1;
                 return 0;

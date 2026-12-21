@@ -148,6 +148,10 @@ def write_test_conf(tmp_dir: str, port: int, extra_lines: list[str], bind_ip: st
         "proxy.enable",
         "proxy.path",
         "proxy.backend",
+        "fastcgi.enable",
+        "fastcgi.path",
+        "fastcgi.backend",
+        "http2.enable",
         "security.rate-limit-rate",
         "security.rate-limit-burst",
     )
@@ -1006,6 +1010,462 @@ def test_websocket_duplex(tmp_dir: str) -> None:
     print("  [PASS] Full-duplex RFC 6455 WebSocket over ws:// & wss:// (Text, Binary-126, Ping/Pong, Close, timeout immunity)")
 
 
+def fcgi_pack_record(rec_type: int, req_id: int, payload: bytes) -> bytes:
+    pad_len = (8 - (len(payload) & 7)) & 7
+    hdr = struct.pack("!BBHHBB", 1, rec_type, req_id, len(payload), pad_len, 0)
+    return hdr + payload + (b"\x00" * pad_len)
+
+
+def fcgi_decode_params(raw: bytes) -> dict[str, str]:
+    params: dict[str, str] = {}
+    i = 0
+    while i < len(raw):
+        if raw[i] & 0x80:
+            nlen = struct.unpack("!I", raw[i : i + 4])[0] & 0x7FFFFFFF
+            i += 4
+        else:
+            nlen = raw[i]
+            i += 1
+        if raw[i] & 0x80:
+            vlen = struct.unpack("!I", raw[i : i + 4])[0] & 0x7FFFFFFF
+            i += 4
+        else:
+            vlen = raw[i]
+            i += 1
+        name = raw[i : i + nlen].decode("latin1")
+        i += nlen
+        val = raw[i : i + vlen].decode("latin1")
+        i += vlen
+        params[name] = val
+    return params
+
+
+def test_fastcgi_upstream_gateway(tmp_dir: str) -> None:
+    import socketserver
+
+    captured_fcgi: list[dict] = []
+
+    class FcgiHandler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            buf = bytearray()
+            params_raw = bytearray()
+            stdin_raw = bytearray()
+            req_id = 1
+            seen_stdin_end = False
+
+            while not seen_stdin_end:
+                while len(buf) < 8:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                ver, rtype, rid, clen, plen, _ = struct.unpack("!BBHHBB", buf[:8])
+                if ver != 1:
+                    return
+                total = 8 + clen + plen
+                while len(buf) < total:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                payload = bytes(buf[8 : 8 + clen])
+                del buf[:total]
+                req_id = rid
+
+                if rtype == 4:  # FCGI_PARAMS
+                    params_raw.extend(payload)
+                elif rtype == 5:  # FCGI_STDIN
+                    if clen == 0:
+                        seen_stdin_end = True
+                    else:
+                        stdin_raw.extend(payload)
+
+            params = fcgi_decode_params(bytes(params_raw))
+            path_info = params.get("PATH_INFO", "")
+            if path_info.startswith("/slow"):
+                time.sleep(2.5)
+
+            captured_fcgi.append({"params": params, "stdin": bytes(stdin_raw)})
+
+            method = params.get("REQUEST_METHOD", "GET")
+            if method == "POST":
+                body_json = json.dumps(
+                    {
+                        "fcgi": True,
+                        "method": method,
+                        "pathInfo": path_info,
+                        "echo": bytes(stdin_raw).decode("utf-8", errors="replace"),
+                    }
+                ).encode("utf-8")
+                cgi = (
+                    b"Status: 201 Created\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"X-Upstream-Engine: python-fcgi-responder\r\n\r\n"
+                    + body_json
+                )
+            else:
+                body_json = json.dumps(
+                    {
+                        "fcgi": True,
+                        "method": method,
+                        "scriptName": params.get("SCRIPT_NAME", ""),
+                        "pathInfo": path_info,
+                        "query": params.get("QUERY_STRING", ""),
+                        "customHdr": params.get("HTTP_X_FCGI_TEST", ""),
+                        "leakedAuth": params.get("HTTP_AUTHORIZATION", ""),
+                    }
+                ).encode("utf-8")
+                cgi = (
+                    b"Status: 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"X-Upstream-Engine: python-fcgi-responder\r\n\r\n"
+                    + body_json
+                )
+
+            end_body = struct.pack("!IB3x", 0, 0)
+            resp_wire = (
+                fcgi_pack_record(6, req_id, cgi)
+                + fcgi_pack_record(6, req_id, b"")
+                + fcgi_pack_record(3, req_id, end_body)
+            )
+            try:
+                self.request.sendall(resp_wire)
+            except OSError:
+                pass
+
+    class ThreadingTCP(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    fcgi_srv = ThreadingTCP(("127.0.0.1", 0), FcgiHandler)
+    fcgi_port = fcgi_srv.server_address[1]
+    t = threading.Thread(target=fcgi_srv.serve_forever, daemon=True)
+    t.start()
+
+    http_port = pick_free_port()
+    dead_port = pick_free_port()
+    conf = write_test_conf(
+        tmp_dir,
+        http_port,
+        [
+            "fastcgi.enable = 1",
+            'fastcgi.path = "/fastcgi"',
+            f'fastcgi.backend = "127.0.0.1:{fcgi_port}"',
+        ],
+    )
+    proc = start_she(conf, http_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+
+    try:
+        # 1. Anonymous FastCGI request must fail closed with 401
+        c_anon, _, _ = raw_http_request(
+            http_port,
+            b"GET /fastcgi/hello?x=42 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_anon, 401, "anonymous /fastcgi/hello rejected with 401")
+
+        # 2. Authenticated GET over FastCGI 1.0 TCP upstream + CGI headers + Authorization stripped
+        c_get, hdrs_get, body_get = raw_http_request(
+            http_port,
+            f"GET /fastcgi/hello?x=42 HTTP/1.1\r\nHost: 127.0.0.1:{http_port}\r\nAuthorization: {auth_hdr}\r\nX-Fcgi-Test: she-e2e\r\nConnection: close\r\n\r\n".encode(
+                "ascii"
+            ),
+        )
+        assert_eq(c_get, 200, "GET /fastcgi/hello?x=42 returns 200 from TCP FastCGI responder")
+        assert_eq(hdrs_get.get("x-upstream-engine", ""), "python-fcgi-responder", "CGI X-Upstream-Engine preserved")
+        assert_eq(hdrs_get.get("x-fastcgi-gateway", ""), "SHE-FCGI/1.0", "X-FastCGI-Gateway header set")
+        j_get = json.loads(body_get.decode("utf-8"))
+        assert_eq(j_get["pathInfo"], "/hello", "FastCGI PATH_INFO stripped /fastcgi prefix")
+        assert_eq(j_get["query"], "x=42", "FastCGI QUERY_STRING passed")
+        assert_eq(j_get["customHdr"], "she-e2e", "FastCGI HTTP_X_FCGI_TEST propagated")
+        assert_eq(j_get["leakedAuth"], "", "SHE Basic Auth header stripped before FastCGI")
+
+        # 3. Authenticated POST body via FCGI_STDIN + Keep-Alive /fastcgi-status?json=1
+        post_body = b'{"fcgi_payload":"stdin_ok"}'
+        with socket.create_connection(("127.0.0.1", http_port), timeout=5) as sock:
+            sock.sendall(
+                f"POST /fastcgi/submit HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {len(post_body)}\r\n\r\n".encode(
+                    "ascii"
+                )
+            )
+            time.sleep(0.05)
+            sock.sendall(post_body)
+            c_post, _, b_post = read_http_response(sock)
+            assert_eq(c_post, 201, "POST /fastcgi/submit returns upstream CGI Status: 201")
+            j_post = json.loads(b_post.decode("utf-8"))
+            assert_eq(j_post["echo"], post_body.decode("utf-8"), "FCGI_STDIN forwarded full POST body")
+
+            sock.sendall(
+                f"GET /fastcgi-status?json=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode(
+                    "ascii"
+                )
+            )
+            c_st, _, b_st = read_http_response(sock)
+            assert_eq(c_st, 200, "Keep-Alive /fastcgi-status?json=1 returns 200")
+            j_st = json.loads(b_st.decode("utf-8"))
+            assert_eq(j_st["mode"], "nonblocking-epoll-fastcgi-tcp", "fastcgi-status reports real mode")
+            assert j_st["total_requests"] >= 2, f"expected >=2 FastCGI requests, got {j_st}"
+
+        # 4. Stalled FastCGI responder returns 504 Gateway Timeout
+        c_504, _, _ = raw_http_request(
+            http_port,
+            f"GET /fastcgi/slow HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode(
+                "ascii"
+            ),
+            timeout=6.0,
+        )
+        assert_eq(c_504, 504, "stalled FastCGI upstream triggers 504 Gateway Timeout")
+
+        # 5. Unreachable FastCGI port returns 502 Bad Gateway
+        bad_port = pick_free_port()
+        bad_conf = write_test_conf(
+            tmp_dir,
+            bad_port,
+            [
+                "fastcgi.enable = 1",
+                'fastcgi.path = "/fastcgi"',
+                f'fastcgi.backend = "127.0.0.1:{dead_port}"',
+            ],
+        )
+        bad_proc = start_she(bad_conf, bad_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+        try:
+            c_502, _, _ = raw_http_request(
+                bad_port,
+                f"GET /fastcgi/hello HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode(
+                    "ascii"
+                ),
+            )
+            assert_eq(c_502, 502, "unreachable FastCGI backend returns 502 Bad Gateway")
+        finally:
+            stop_proc(bad_proc)
+    finally:
+        stop_proc(proc)
+        fcgi_srv.shutdown()
+        fcgi_srv.server_close()
+
+    print("  [PASS] Real non-blocking FastCGI 1.0 TCP upstream (GET/POST STDIN, CGI status, Keep-Alive, 502/504)")
+
+
+def h2_pack_frame(ftype: int, flags: int, stream_id: int, payload: bytes = b"") -> bytes:
+    plen = len(payload)
+    hdr = bytes([(plen >> 16) & 0xFF, (plen >> 8) & 0xFF, plen & 0xFF, ftype, flags]) + struct.pack(
+        "!I", stream_id & 0x7FFFFFFF
+    )
+    return hdr + payload
+
+
+def h2_read_frame(sock: socket.socket) -> tuple[int, int, int, bytes]:
+    hdr = ws_recv_exact(sock, 9)
+    plen = (hdr[0] << 16) | (hdr[1] << 8) | hdr[2]
+    ftype = hdr[3]
+    fflags = hdr[4]
+    sid = struct.unpack("!I", hdr[5:9])[0] & 0x7FFFFFFF
+    payload = ws_recv_exact(sock, plen) if plen > 0 else b""
+    return ftype, fflags, sid, payload
+
+
+def hpack_encode_lit_str(s: bytes) -> bytes:
+    # 7-bit integer without Huffman (prefix 0x00)
+    n = len(s)
+    if n < 127:
+        return bytes([n]) + s
+    out = bytearray([0x7F])
+    n -= 127
+    while n >= 128:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    out.append(n)
+    return bytes(out) + s
+
+
+def hpack_encode_get_headers(path: str, authority: str, scheme: str = "http", auth: str | None = None) -> bytes:
+    out = bytearray()
+    out.append(0x82)  # :method GET
+    out.append(0x87 if scheme == "https" else 0x86)  # :scheme https/http
+    out.append(0x04)  # :path literal without indexing
+    out.extend(hpack_encode_lit_str(path.encode("ascii")))
+    out.append(0x01)  # :authority literal without indexing
+    out.extend(hpack_encode_lit_str(authority.encode("ascii")))
+    if auth:
+        out.extend(b"\x0f\x08")  # authorization literal without indexing (4-bit prefix index 23 = 15 + 8)
+        out.extend(hpack_encode_lit_str(auth.encode("ascii")))
+    return bytes(out)
+
+
+def hpack_extract_status(block: bytes) -> str:
+    if not block:
+        return ""
+    b0 = block[0]
+    static_status = {0x88: "200", 0x89: "204", 0x8A: "206", 0x8B: "304", 0x8C: "400", 0x8D: "404", 0x8E: "500"}
+    if b0 in static_status:
+        return static_status[b0]
+    if b0 == 0x08 and len(block) >= 2:
+        slen = block[1] & 0x7F
+        return block[2 : 2 + slen].decode("ascii", errors="replace")
+    return ""
+
+
+def h2_collect_stream_response(sock: socket.socket, stream_id: int) -> tuple[str, bytes]:
+    status = ""
+    body = bytearray()
+    while True:
+        ftype, fflags, sid, payload = h2_read_frame(sock)
+        if ftype in (0x04, 0x06, 0x08) and sid == 0:
+            # Skip server connection-level SETTINGS / PING / WINDOW_UPDATE
+            continue
+        if sid != stream_id:
+            continue
+        if ftype == 0x01:  # HEADERS
+            status = hpack_extract_status(payload)
+            if fflags & 0x01:  # END_STREAM
+                break
+        elif ftype == 0x00:  # DATA
+            body.extend(payload)
+            if fflags & 0x01:
+                break
+    return status, bytes(body)
+
+
+def test_http2_h2c_and_alpn_tls(tmp_dir: str) -> None:
+    h2_http_port = pick_free_port()
+    h2_tls_port = pick_free_port()
+    cert_path, key_path = generate_self_signed_cert(tmp_dir)
+    conf = write_test_conf(
+        tmp_dir,
+        h2_http_port,
+        [
+            "http2.enable = 1",
+            "ssl.enable = 1",
+            f"ssl.tls-port = {h2_tls_port}",
+            f'ssl.cert = "{cert_path}"',
+            f'ssl.key = "{key_path}"',
+        ],
+    )
+    proc = start_she(
+        conf,
+        h2_http_port,
+        tls_port=h2_tls_port,
+        env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS},
+    )
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+
+    try:
+        # 1. Plaintext h2c Prior-Knowledge session
+        with socket.create_connection(("127.0.0.1", h2_http_port), timeout=5) as h2_sock:
+            h2_sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            h2_sock.sendall(h2_pack_frame(0x04, 0x00, 0, b""))  # empty SETTINGS
+            h2_sock.sendall(h2_pack_frame(0x06, 0x00, 0, b"H2PING01"))  # PING
+
+            saw_srv_settings = False
+            saw_settings_ack = False
+            saw_ping_ack = False
+            while not (saw_srv_settings and saw_settings_ack and saw_ping_ack):
+                ft, ff, sid, pay = h2_read_frame(h2_sock)
+                if ft == 0x04 and sid == 0 and (ff & 0x01) == 0:
+                    saw_srv_settings = True
+                    h2_sock.sendall(h2_pack_frame(0x04, 0x01, 0, b""))  # ACK server SETTINGS
+                elif ft == 0x04 and sid == 0 and (ff & 0x01) == 1:
+                    saw_settings_ack = True
+                elif ft == 0x06 and sid == 0 and (ff & 0x01) == 1:
+                    assert_eq(pay, b"H2PING01", "h2c PING ACK echoes 8-byte opaque payload")
+                    saw_ping_ack = True
+
+            # Stream 1: GET /index.html
+            h2_sock.sendall(
+                h2_pack_frame(0x01, 0x05, 1, hpack_encode_get_headers("/index.html", f"127.0.0.1:{h2_http_port}"))
+            )
+            st1, b1 = h2_collect_stream_response(h2_sock, 1)
+            assert_eq(st1, "200", "h2c GET /index.html returns :status 200")
+            with open(os.path.join(C_SERVER_DIR, "www", "index.html"), "rb") as f:
+                assert_eq(b1, f.read(), "h2c GET /index.html body matches disk verbatim")
+
+            # Stream 3: GET /secure/ anonymously -> 401
+            h2_sock.sendall(
+                h2_pack_frame(0x01, 0x05, 3, hpack_encode_get_headers("/secure/", f"127.0.0.1:{h2_http_port}"))
+            )
+            st3, _ = h2_collect_stream_response(h2_sock, 3)
+            assert_eq(st3, "401", "h2c anonymous GET /secure/ rejected with :status 401")
+
+            # Stream 5: GET /secure/ with Basic Auth -> 200
+            h2_sock.sendall(
+                h2_pack_frame(
+                    0x01, 0x05, 5, hpack_encode_get_headers("/secure/", f"127.0.0.1:{h2_http_port}", auth=auth_hdr)
+                )
+            )
+            st5, _ = h2_collect_stream_response(h2_sock, 5)
+            assert_eq(st5, "200", "h2c authenticated GET /secure/ returns :status 200")
+
+            # Stream 7: GET /h2-status?json=1 -> 200 + live RFC 9113 telemetry
+            h2_sock.sendall(
+                h2_pack_frame(
+                    0x01, 0x05, 7, hpack_encode_get_headers("/h2-status?json=1", f"127.0.0.1:{h2_http_port}", auth=auth_hdr)
+                )
+            )
+            st7, b7 = h2_collect_stream_response(h2_sock, 7)
+            assert_eq(st7, "200", "h2c /h2-status?json=1 returns :status 200")
+            j7 = json.loads(b7.decode("utf-8"))
+            assert_eq(j7["mode"], "rfc9113-h2c-and-alpn-h2", "h2-status reports real RFC 9113 mode")
+            assert_eq(j7["hpack_huffman"], True, "h2-status reports HPACK Huffman active")
+            assert j7["h2_streams_total"] >= 3, f"expected >=3 prior completed H2 streams, got {j7}"
+
+            # Clean GOAWAY shutdown
+            h2_sock.sendall(h2_pack_frame(0x07, 0x00, 0, struct.pack("!II", 7, 0)))
+            assert_eq(h2_sock.recv(64), b"", "h2c socket closes cleanly after GOAWAY")
+
+        # 2. Native OpenSSL TLS ALPN "h2" session
+        ctx = ssl.create_default_context(cafile=cert_path)
+        ctx.set_alpn_protocols(["h2", "http/1.1"])
+        with socket.create_connection(("127.0.0.1", h2_tls_port), timeout=5) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as h2_tls:
+                assert_eq(h2_tls.selected_alpn_protocol(), "h2", "TLS ALPN negotiates HTTP/2 (h2)")
+                h2_tls.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                h2_tls.sendall(h2_pack_frame(0x04, 0x00, 0, b""))
+
+                # Drain initial server SETTINGS + ACK
+                seen_s = False
+                seen_a = False
+                while not (seen_s and seen_a):
+                    ft, ff, sid, _ = h2_read_frame(h2_tls)
+                    if ft == 0x04 and sid == 0 and (ff & 0x01) == 0:
+                        seen_s = True
+                        h2_tls.sendall(h2_pack_frame(0x04, 0x01, 0, b""))
+                    elif ft == 0x04 and sid == 0 and (ff & 0x01) == 1:
+                        seen_a = True
+
+                h2_tls.sendall(
+                    h2_pack_frame(
+                        0x01,
+                        0x05,
+                        1,
+                        hpack_encode_get_headers("/style.css", f"127.0.0.1:{h2_tls_port}", scheme="https"),
+                    )
+                )
+                st_css, b_css = h2_collect_stream_response(h2_tls, 1)
+                assert_eq(st_css, "200", "TLS ALPN h2 GET /style.css returns :status 200")
+                with open(os.path.join(C_SERVER_DIR, "www", "style.css"), "rb") as f:
+                    assert_eq(b_css, f.read(), "TLS ALPN h2 static file matches disk byte-for-byte")
+
+                h2_tls.sendall(
+                    h2_pack_frame(
+                        0x01,
+                        0x05,
+                        3,
+                        hpack_encode_get_headers(
+                            "/metrics-json", f"127.0.0.1:{h2_tls_port}", scheme="https", auth=auth_hdr
+                        ),
+                    )
+                )
+                st_met, b_met = h2_collect_stream_response(h2_tls, 3)
+                assert_eq(st_met, "200", "TLS ALPN h2 /metrics-json returns :status 200")
+                j_met = json.loads(b_met.decode("utf-8"))
+                assert j_met["http2_connections_total"] >= 2, f"expected >=2 H2 conns, got {j_met}"
+                assert j_met["http2_streams_total"] >= 5, f"expected >=5 prior completed H2 streams, got {j_met}"
+                assert "fastcgi_requests_total" in j_met, "metrics-json exposes fastcgi_requests_total"
+    finally:
+        stop_proc(proc)
+    print("  [PASS] HTTP/2 RFC 9113 (h2c prior-knowledge & TLS ALPN h2, HPACK, Auth, static DATA & GOAWAY)")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SHE E2E Security & Protocol Regression Suite")
     parser.add_argument("--studio-url", default="", help="Optional Studio Express URL (e.g. http://127.0.0.1:3000)")
@@ -1023,6 +1483,8 @@ def main() -> int:
         test_multi_worker_reuseport(tmp_dir)
         test_reverse_proxy_forwarding(tmp_dir)
         test_websocket_duplex(tmp_dir)
+        test_fastcgi_upstream_gateway(tmp_dir)
+        test_http2_h2c_and_alpn_tls(tmp_dir)
         if args.studio_url:
             test_studio_control_plane(args.studio_url.rstrip("/"))
 

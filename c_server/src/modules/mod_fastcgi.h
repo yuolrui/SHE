@@ -2,7 +2,13 @@
 #define MOD_FASTCGI_H
 
 #include "modules/she_plugin.h"
+#include "core/she_buffer.h"
 #include <stdint.h>
+#include <stddef.h>
+#include <time.h>
+
+typedef struct she_server she_server_t;
+typedef struct she_connection she_connection_t;
 
 #define FCGI_VERSION_1           1
 #define FCGI_BEGIN_REQUEST       1
@@ -20,6 +26,11 @@
 #define FCGI_RESPONDER           1
 #define FCGI_AUTHORIZER          2
 #define FCGI_FILTER              3
+
+#define FCGI_REQUEST_COMPLETE    0
+#define FCGI_CANT_MPX_CONN       1
+#define FCGI_OVERLOADED          2
+#define FCGI_UNKNOWN_ROLE        3
 
 typedef struct {
     uint8_t version;
@@ -43,5 +54,16 @@ typedef struct {
 } __attribute__((packed)) fcgi_end_request_body_t;
 
 she_plugin_t *mod_fastcgi_plugin_init(void);
+
+void she_fastcgi_cleanup_connection(she_server_t *srv, she_connection_t *con);
+int she_fastcgi_check_timeout(she_server_t *srv, she_connection_t *con, time_t now, int timeout_sec);
+
+int she_fastcgi_encode_param(she_buffer_t *b, const char *name, const char *value);
+int she_fastcgi_build_request_stream(const she_server_t *srv, const she_connection_t *con,
+                                     uint16_t request_id, she_buffer_t *out_stream);
+int she_fastcgi_parse_cgi_response(const char *raw, size_t len,
+                                   int *status_out, char *reason_out, size_t reason_max,
+                                   char *hdrs_out, size_t hdrs_max,
+                                   const char **body_out, size_t *body_len_out);
 
 #endif /* MOD_FASTCGI_H */
