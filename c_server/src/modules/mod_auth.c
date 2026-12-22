@@ -1,6 +1,7 @@
 #include "modules/mod_auth.h"
 #include "core/she_server.h"
 #include "core/she_connection.h"
+#include "security/she_security.h"
 #include <openssl/crypto.h>
 #include <string.h>
 #include <stdio.h>
@@ -153,6 +154,7 @@ static int is_protected_module_or_status_endpoint(const char *uri) {
         strncmp(uri, "/websocket", 10) == 0 ||
         strncmp(uri, "/proxy/", 7) == 0 ||
         strncmp(uri, "/fastcgi/", 9) == 0 ||
+        strncmp(uri, "/upstream/", 10) == 0 ||
         strncmp(uri, "/v1/", 4) == 0) {
         return 1;
     }
@@ -222,14 +224,17 @@ void mod_auth_send_401(she_server_t *srv, she_connection_t *con) {
         "HTTP/1.1 401 Unauthorized\r\n"
         "Date: %s\r\n"
         "Server: %s\r\n"
-        "WWW-Authenticate: Basic realm=\"SHE Secure Area\"\r\n"
+        "WWW-Authenticate: Basic realm=\"SHE Secure Area\", charset=\"UTF-8\"\r\n"
         "Content-Type: text/html; charset=utf-8\r\n"
-        "Content-Length: %d\r\n"
-        "Connection: %s\r\n"
-        "\r\n",
+        "Content-Length: %d\r\n",
         date_buf,
         srv->config.server_tag,
-        body_len,
+        body_len);
+    if (srv->security) {
+        she_security_append_headers(srv->security, con);
+    }
+    she_buffer_append_printf(con->response_headers,
+        "Connection: %s\r\n\r\n",
         con->keep_alive ? "keep-alive" : "close");
         
     she_chunkqueue_append_buffer(con->write_queue, con->response_headers);

@@ -3,6 +3,7 @@
 #include "core/she_connection.h"
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <ctype.h>
 
@@ -151,31 +152,110 @@ int she_security_validate_host(she_security_t *sec, const char *host) {
             return 0;
         }
     }
+
+    if (sec->config.allowed_host_suffix[0] != '\0') {
+        char host_only[256];
+        if (host[0] == '[') {
+            const char *cb = strchr(host + 1, ']');
+            if (!cb) {
+                sec->total_host_rejections++;
+                return 0;
+            }
+            size_t hlen = (size_t)(cb - (host + 1));
+            if (hlen == 0 || hlen >= sizeof(host_only)) {
+                sec->total_host_rejections++;
+                return 0;
+            }
+            memcpy(host_only, host + 1, hlen);
+            host_only[hlen] = '\0';
+        } else {
+            const char *colon = strchr(host, ':');
+            size_t hlen = colon ? (size_t)(colon - host) : len;
+            if (hlen == 0 || hlen >= sizeof(host_only)) {
+                sec->total_host_rejections++;
+                return 0;
+            }
+            memcpy(host_only, host, hlen);
+            host_only[hlen] = '\0';
+        }
+
+        const char *sfx = sec->config.allowed_host_suffix;
+        while (*sfx == '.') sfx++;
+        size_t slen = strlen(sfx);
+        size_t hlen = strlen(host_only);
+        int ok = 0;
+        if (slen == 0) {
+            ok = 1;
+        } else if (hlen == slen && strcasecmp(host_only, sfx) == 0) {
+            ok = 1;
+        } else if (hlen > slen && host_only[hlen - slen - 1] == '.' &&
+                   strcasecmp(host_only + hlen - slen, sfx) == 0) {
+            ok = 1;
+        }
+        if (!ok) {
+            sec->total_host_rejections++;
+            return 0;
+        }
+    }
     
     return 1;
 }
 
+static int she_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 int she_security_validate_uri(const char *uri) {
     if (!uri || !*uri) return 0;
-    
-    /* Null byte or CRLF injection in URL encoding */
-    if (strstr(uri, "%00") != NULL || strstr(uri, "%0D") != NULL || strstr(uri, "%0d") != NULL ||
-        strstr(uri, "%0A") != NULL || strstr(uri, "%0a") != NULL) {
-        return 0;
+
+    /* Decode a single pass into a bounded buffer to catch %00, %0d/%0a, %2e%2e, %2f, %5c */
+    char norm[4096];
+    size_t nlen = 0;
+    for (const char *p = uri; *p != '\0' && *p != '?' && *p != '#'; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '%' && p[1] != '\0' && p[2] != '\0') {
+            int h1 = she_hex_nibble(p[1]);
+            int h2 = she_hex_nibble(p[2]);
+            if (h1 >= 0 && h2 >= 0) {
+                unsigned char dec = (unsigned char)((h1 << 4) | h2);
+                if (dec == 0x00 || dec == 0x0D || dec == 0x0A || dec < 0x20 || dec == 0x7f) {
+                    return 0;
+                }
+                if (nlen + 1 < sizeof(norm)) norm[nlen++] = (char)dec;
+                p += 2;
+                continue;
+            }
+        } else if (ch == 0x00 || ch == 0x0D || ch == 0x0A || ch < 0x20 || ch == 0x7f) {
+            return 0;
+        }
+        if (nlen + 1 < sizeof(norm)) norm[nlen++] = (char)ch;
     }
-    
+    norm[nlen] = '\0';
+
+    /* Also check query/fragment for encoded NUL or CRLF injection */
+    const char *tail = strpbrk(uri, "?#");
+    if (tail) {
+        if (strstr(tail, "%00") != NULL || strstr(tail, "%0D") != NULL || strstr(tail, "%0d") != NULL ||
+            strstr(tail, "%0A") != NULL || strstr(tail, "%0a") != NULL) {
+            return 0;
+        }
+    }
+
     /* Segment-accurate dot-dot traversal check (allows valid names like /..foo) */
-    const char *p = uri;
-    while (*p && *p != '?' && *p != '#') {
-        if (*p == '/' || *p == '\\') {
-            if (p[1] == '.' && p[2] == '.' &&
-                (p[3] == '/' || p[3] == '\\' || p[3] == '\0' || p[3] == '?' || p[3] == '#')) {
+    const char *q = norm;
+    while (*q != '\0') {
+        if (*q == '/' || *q == '\\') {
+            if (q[1] == '.' && q[2] == '.' &&
+                (q[3] == '/' || q[3] == '\\' || q[3] == '\0')) {
                 return 0;
             }
         }
-        p++;
+        q++;
     }
-    
+
     return 1;
 }
 
@@ -208,6 +288,12 @@ int she_security_append_headers(she_security_t *sec, she_connection_t *con) {
         "Referrer-Policy: strict-origin-when-cross-origin\r\n"
         "X-SHE-Engine: Secure HTTP Engine v1.0\r\n"
     );
+
+    /* RFC 6797 §7.2: Emit HSTS strictly over TLS/HTTPS connections */
+    if (con->is_tls) {
+        she_buffer_append_string(con->response_headers,
+            "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n");
+    }
     
     return 0;
 }

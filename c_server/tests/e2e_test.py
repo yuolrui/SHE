@@ -2960,6 +2960,129 @@ def test_parser_hardening_options_405_416_and_log_reopen(tmp_dir: str) -> None:
     print("  [PASS] Parser hardening (%00/ver/dup-Host), OPTIONS 204, 405 Allow, 416 Content-Range & SIGHUP log reopen")
 
 
+def test_security_headers_401_hsts_and_vhost_sighup(tmp_dir: str) -> None:
+    import signal
+
+    http_port = pick_free_port()
+    tls_port = pick_free_port()
+    cert_path, key_path = generate_self_signed_cert(tmp_dir)
+
+    hot_dir = os.path.join(tmp_dir, "hot_vhost")
+    os.makedirs(hot_dir, exist_ok=True)
+    with open(os.path.join(hot_dir, "index.html"), "w", encoding="utf-8") as f:
+        f.write("<html><body>Hot Reloaded VHost OK</body></html>\n")
+
+    conf = write_test_conf(
+        tmp_dir,
+        http_port,
+        [
+            "ssl.enable = 1",
+            f"ssl.tls-port = {tls_port}",
+            f'ssl.cert = "{cert_path}"',
+            f'ssl.key = "{key_path}"',
+            'vhost.map = "docs.local:./www/docs"',
+        ],
+    )
+    proc = start_she(
+        conf,
+        http_port,
+        tls_port=tls_port,
+        env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS},
+    )
+
+    try:
+        # 1. Plaintext 401 includes security headers & RFC 7617 charset="UTF-8", omits HSTS
+        c_401, h_401, _ = raw_http_request(
+            http_port,
+            b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_401, 401, "anonymous GET /metrics returns 401")
+        assert_eq(h_401.get("x-content-type-options", ""), "nosniff", "401 includes X-Content-Type-Options: nosniff")
+        assert 'charset="UTF-8"' in h_401.get("www-authenticate", ""), "401 WWW-Authenticate includes charset=\"UTF-8\""
+        assert "strict-transport-security" not in h_401, "plaintext 401 must omit HSTS"
+
+        # 2. Percent-encoded traversal rejected
+        c_trav, _, _ = raw_http_request(
+            http_port,
+            b"GET /%2e%2e/etc/passwd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert c_trav in (400, 403), f"expected 400/403 for /%2e%2e/etc/passwd, got {c_trav}"
+
+        # 3. Bracketed IPv6 Host header handled cleanly by mod_vhost
+        c_v6h, _, _ = raw_http_request(
+            http_port,
+            f"GET /style.css HTTP/1.1\r\nHost: [::1]:{http_port}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_v6h, 200, "bracketed IPv6 Host header returns 200")
+
+        # 4. Native TLS emits Strict-Transport-Security on both 200 and 401 responses
+        ctx = ssl.create_default_context(cafile=cert_path)
+        ctx.set_alpn_protocols(["http/1.1"])
+        with socket.create_connection(("127.0.0.1", tls_port), timeout=5) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as tls_sock:
+                tls_sock.sendall(
+                    f"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1:{tls_port}\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                c_tls_200, h_tls_200, _ = read_http_response(tls_sock)
+        assert_eq(c_tls_200, 200, "HTTPS GET /style.css returns 200")
+        assert_eq(
+            h_tls_200.get("strict-transport-security", ""),
+            "max-age=31536000; includeSubDomains",
+            "HTTPS 200 emits RFC 6797 Strict-Transport-Security",
+        )
+
+        with socket.create_connection(("127.0.0.1", tls_port), timeout=5) as raw_sock:
+            with ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as tls_sock:
+                tls_sock.sendall(
+                    f"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{tls_port}\r\nConnection: close\r\n\r\n".encode("ascii")
+                )
+                c_tls_401, h_tls_401, _ = read_http_response(tls_sock)
+        assert_eq(c_tls_401, 401, "HTTPS anonymous GET /metrics returns 401")
+        assert_eq(
+            h_tls_401.get("strict-transport-security", ""),
+            "max-age=31536000; includeSubDomains",
+            "HTTPS 401 emits RFC 6797 Strict-Transport-Security",
+        )
+
+        # 5. Zero-downtime SIGHUP vhost.map hot reload
+        write_test_conf(
+            tmp_dir,
+            http_port,
+            [
+                "ssl.enable = 1",
+                f"ssl.tls-port = {tls_port}",
+                f'ssl.cert = "{cert_path}"',
+                f'ssl.key = "{key_path}"',
+                f'vhost.map = "docs.local:./www/docs,hot.local:{hot_dir}"',
+            ],
+        )
+        proc.send_signal(signal.SIGHUP)
+        auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+        deadline = time.time() + 3.0
+        reloaded = False
+        while time.time() < deadline:
+            c_hot, _, b_hot = raw_http_request(
+                http_port,
+                f"GET / HTTP/1.1\r\nHost: hot.local:{http_port}\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode(
+                    "ascii"
+                ),
+            )
+            if c_hot == 200 and b"Hot Reloaded VHost OK" in b_hot:
+                reloaded = True
+                break
+            time.sleep(0.1)
+        assert reloaded, "SIGHUP must hot-reload vhost.map and serve hot.local docroot without restart"
+        c_hot_anon, _, _ = raw_http_request(
+            http_port,
+            f"GET / HTTP/1.1\r\nHost: hot.local:{http_port}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_hot_anon, 401, "hot-reloaded external vhost enforces fail-closed 401 without auth")
+    finally:
+        stop_proc(proc)
+
+    print("  [PASS] Security headers on 401 (charset=UTF-8), %2e%2e traversal block, TLS-only HSTS & SIGHUP vhost reload")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SHE E2E Security & Protocol Regression Suite")
     parser.add_argument("--studio-url", default="", help="Optional Studio Express URL (e.g. http://127.0.0.1:3000)")
@@ -2990,6 +3113,7 @@ def main() -> int:
         test_dirlisting_xss_symlink_and_412_preconditions(tmp_dir)
         test_unix_domain_socket_proxy_and_fastcgi(tmp_dir)
         test_parser_hardening_options_405_416_and_log_reopen(tmp_dir)
+        test_security_headers_401_hsts_and_vhost_sighup(tmp_dir)
         if args.studio_url:
             test_studio_control_plane(args.studio_url.rstrip("/"))
 

@@ -1038,6 +1038,69 @@ static void test_http_parser_smuggling_and_rfc_hardening(void) {
     she_http_request_free(&req);
 }
 
+static void test_security_host_suffix_uri_encoding_and_hsts(void) {
+    she_security_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.enable_security_headers = 1;
+    cfg.strict_host_check = 1;
+    cfg.block_smuggling = 1;
+    snprintf(cfg.allowed_host_suffix, sizeof(cfg.allowed_host_suffix), "local");
+
+    she_security_t *sec = she_security_init(&cfg);
+    SHE_TEST_ASSERT(sec != NULL, "init security context with allowed_host_suffix=local");
+
+    /* Host suffix boundary enforcement (exact match or .suffix, with optional :port and bracketed IPv6) */
+    SHE_TEST_ASSERT(she_security_validate_host(sec, "local") == 1,
+                    "allow exact allowed_host_suffix match 'local'");
+    SHE_TEST_ASSERT(she_security_validate_host(sec, "api.local") == 1,
+                    "allow subdomain match 'api.local'");
+    SHE_TEST_ASSERT(she_security_validate_host(sec, "api.local:8899") == 1,
+                    "allow subdomain with port 'api.local:8899'");
+    SHE_TEST_ASSERT(she_security_validate_host(sec, "[local]:8899") == 1,
+                    "allow bracketed host matching suffix '[local]:8899'");
+    SHE_TEST_ASSERT(she_security_validate_host(sec, "evil.com") == 0,
+                    "reject unrelated host 'evil.com'");
+    SHE_TEST_ASSERT(she_security_validate_host(sec, "fakelocal") == 0,
+                    "reject non-boundary suffix spoof 'fakelocal'");
+    SHE_TEST_ASSERT(she_security_validate_host(sec, "local.evil.com") == 0,
+                    "reject prefix spoof 'local.evil.com'");
+
+    /* Percent-encoded traversal & query/fragment injection */
+    SHE_TEST_ASSERT(she_security_validate_uri("/%2e%2e/etc/passwd") == 0,
+                    "reject percent-encoded dot-dot traversal /%2e%2e/etc/passwd");
+    SHE_TEST_ASSERT(she_security_validate_uri("/a/..%2fb") == 0,
+                    "reject percent-encoded slash traversal /a/..%2fb");
+    SHE_TEST_ASSERT(she_security_validate_uri("/a/..%5cb") == 0,
+                    "reject percent-encoded backslash traversal /a/..%5cb");
+    SHE_TEST_ASSERT(she_security_validate_uri("/ok?x=%00") == 0,
+                    "reject encoded NUL byte in query string");
+    SHE_TEST_ASSERT(she_security_validate_uri("/..foo") == 1,
+                    "allow legitimate filename starting with '..' (/..foo)");
+    SHE_TEST_ASSERT(she_security_validate_uri("/docs/index.html?a=1") == 1,
+                    "allow normal path with query string");
+
+    /* RFC 6797 HSTS emitted strictly over TLS */
+    she_connection_t *c_plain = she_connection_init(-1, NULL);
+    SHE_TEST_ASSERT(c_plain != NULL, "init plaintext connection for HSTS check");
+    c_plain->is_tls = 0;
+    she_security_append_headers(sec, c_plain);
+    SHE_TEST_ASSERT(strstr(she_buffer_cstr(c_plain->response_headers), "X-Content-Type-Options: nosniff") != NULL &&
+                    strstr(she_buffer_cstr(c_plain->response_headers), "Strict-Transport-Security:") == NULL,
+                    "plaintext response includes nosniff and omits HSTS");
+    she_connection_free(c_plain);
+
+    she_connection_t *c_tls = she_connection_init(-1, NULL);
+    SHE_TEST_ASSERT(c_tls != NULL, "init TLS connection for HSTS check");
+    c_tls->is_tls = 1;
+    she_security_append_headers(sec, c_tls);
+    SHE_TEST_ASSERT(strstr(she_buffer_cstr(c_tls->response_headers),
+                           "Strict-Transport-Security: max-age=31536000; includeSubDomains") != NULL,
+                    "TLS response emits RFC 6797 Strict-Transport-Security header");
+    she_connection_free(c_tls);
+
+    she_security_free(sec);
+}
+
 static void test_ipv6_addressing_and_host_validation(void) {
     she_security_t *sec = she_security_init(NULL);
     SHE_TEST_ASSERT(sec != NULL, "init security context for IPv6 host check");
@@ -1477,6 +1540,7 @@ int main(void) {
     test_unix_socket_backend_parsers();
     test_if_match_and_ius_preconditions();
     test_http_parser_smuggling_and_rfc_hardening();
+    test_security_host_suffix_uri_encoding_and_hsts();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }

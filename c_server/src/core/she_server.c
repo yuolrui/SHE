@@ -923,6 +923,7 @@ int she_server_hot_reload_config(she_server_t *srv, const char *conf_path) {
         srv->config.proxy_fail_cooldown_sec = updated.proxy_fail_cooldown_sec;
         snprintf(srv->config.fastcgi_backend, sizeof(srv->config.fastcgi_backend), "%s", updated.fastcgi_backend);
         srv->config.fastcgi_fail_cooldown_sec = updated.fastcgi_fail_cooldown_sec;
+        snprintf(srv->config.vhost_map, sizeof(srv->config.vhost_map), "%s", updated.vhost_map);
         srv->config.security_cfg = updated.security_cfg;
         if (srv->security) {
             srv->security->config = updated.security_cfg;
