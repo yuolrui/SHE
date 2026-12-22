@@ -16,6 +16,8 @@ static int g_ssl_cert_loaded = 0;
 static int g_ssl_alpn_h2 = 1;
 static int g_ssl_mtls_mode = 0;
 static int g_ssl_mtls_ca_loaded = 0;
+static int g_ssl_crl_loaded = 0;
+static uint64_t g_ssl_tls_reloads = 0;
 
 static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
                           const unsigned char *in, unsigned int inlen, void *arg) {
@@ -90,30 +92,45 @@ SSL_CTX *she_ssl_get_context(void) {
     return g_ssl_ctx;
 }
 
-int she_ssl_configure(const she_server_config_t *cfg) {
-    g_ssl_cert_loaded = 0;
-    g_ssl_mtls_mode = 0;
-    g_ssl_mtls_ca_loaded = 0;
-    if (!g_ssl_ctx) return -1;
-    SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_NONE, NULL);
-    g_ssl_alpn_h2 = (cfg && cfg->http2_enabled) ? 1 : 0;
+static SSL_CTX *ssl_create_base_ctx(void) {
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) return NULL;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION | SSL_OP_CIPHER_SERVER_PREFERENCE);
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    SSL_CTX_set_ciphersuites(ctx,
+        "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256");
+    SSL_CTX_set_alpn_select_cb(ctx, alpn_select_cb, NULL);
+    return ctx;
+}
+
+static int ssl_populate_ctx(SSL_CTX *ctx, const she_server_config_t *cfg,
+                            int *out_cert_loaded, int *out_mtls_mode,
+                            int *out_ca_loaded, int *out_crl_loaded) {
+    *out_cert_loaded = 0;
+    *out_mtls_mode = 0;
+    *out_ca_loaded = 0;
+    *out_crl_loaded = 0;
+
+    if (!ctx) return -1;
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     if (!cfg || !cfg->ssl_enabled) return 0;
 
     if (!cfg->ssl_cert_file[0] || !cfg->ssl_key_file[0]) {
         fprintf(stderr, "[ERROR] mod_ssl: ssl.enable=1 requires ssl.cert and ssl.key PEM files\n");
         return -1;
     }
-    if (SSL_CTX_use_certificate_chain_file(g_ssl_ctx, cfg->ssl_cert_file) != 1) {
+    if (SSL_CTX_use_certificate_chain_file(ctx, cfg->ssl_cert_file) != 1) {
         fprintf(stderr, "[ERROR] mod_ssl: Failed to load certificate file '%s'\n", cfg->ssl_cert_file);
         ERR_print_errors_fp(stderr);
         return -1;
     }
-    if (SSL_CTX_use_PrivateKey_file(g_ssl_ctx, cfg->ssl_key_file, SSL_FILETYPE_PEM) != 1) {
+    if (SSL_CTX_use_PrivateKey_file(ctx, cfg->ssl_key_file, SSL_FILETYPE_PEM) != 1) {
         fprintf(stderr, "[ERROR] mod_ssl: Failed to load private key file '%s'\n", cfg->ssl_key_file);
         ERR_print_errors_fp(stderr);
         return -1;
     }
-    if (SSL_CTX_check_private_key(g_ssl_ctx) != 1) {
+    if (SSL_CTX_check_private_key(ctx) != 1) {
         fprintf(stderr, "[ERROR] mod_ssl: Private key does not match certificate public key\n");
         return -1;
     }
@@ -124,26 +141,91 @@ int she_ssl_configure(const she_server_config_t *cfg) {
                     cfg->ssl_verify_client);
             return -1;
         }
-        if (SSL_CTX_load_verify_locations(g_ssl_ctx, cfg->ssl_client_ca_file, NULL) != 1) {
+        if (SSL_CTX_load_verify_locations(ctx, cfg->ssl_client_ca_file, NULL) != 1) {
             fprintf(stderr, "[ERROR] mod_ssl: Failed to load client CA file '%s'\n", cfg->ssl_client_ca_file);
             ERR_print_errors_fp(stderr);
             return -1;
         }
         STACK_OF(X509_NAME) *ca_names = SSL_load_client_CA_file(cfg->ssl_client_ca_file);
         if (ca_names) {
-            SSL_CTX_set_client_CA_list(g_ssl_ctx, ca_names);
+            SSL_CTX_set_client_CA_list(ctx, ca_names);
         }
+
+        if (cfg->ssl_crl_file[0] != '\0') {
+            X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+            X509_LOOKUP *lookup = store ? X509_STORE_add_lookup(store, X509_LOOKUP_file()) : NULL;
+            if (!lookup || X509_load_crl_file(lookup, cfg->ssl_crl_file, X509_FILETYPE_PEM) <= 0) {
+                fprintf(stderr, "[ERROR] mod_ssl: Failed to load X.509 CRL file '%s'\n", cfg->ssl_crl_file);
+                ERR_print_errors_fp(stderr);
+                return -1;
+            }
+            X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+            *out_crl_loaded = 1;
+        }
+
         int verify_flags = SSL_VERIFY_PEER;
         if (cfg->ssl_verify_client >= 2) {
             verify_flags |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT | SSL_VERIFY_CLIENT_ONCE;
         }
-        SSL_CTX_set_verify(g_ssl_ctx, verify_flags, NULL);
-        SSL_CTX_set_verify_depth(g_ssl_ctx, 4);
-        g_ssl_mtls_mode = cfg->ssl_verify_client;
-        g_ssl_mtls_ca_loaded = 1;
+        SSL_CTX_set_verify(ctx, verify_flags, NULL);
+        SSL_CTX_set_verify_depth(ctx, 4);
+        *out_mtls_mode = cfg->ssl_verify_client;
+        *out_ca_loaded = 1;
     }
 
-    g_ssl_cert_loaded = 1;
+    *out_cert_loaded = 1;
+    return 0;
+}
+
+int she_ssl_configure(const she_server_config_t *cfg) {
+    g_ssl_cert_loaded = 0;
+    g_ssl_mtls_mode = 0;
+    g_ssl_mtls_ca_loaded = 0;
+    g_ssl_crl_loaded = 0;
+    if (!g_ssl_ctx) return -1;
+    g_ssl_alpn_h2 = (cfg && cfg->http2_enabled) ? 1 : 0;
+
+    /* Replace context cleanly so repeated calls (e.g. unit tests) never retain stale CA/CRL state */
+    SSL_CTX *new_ctx = ssl_create_base_ctx();
+    if (!new_ctx) return -1;
+    int cert_ok = 0, mtls_mode = 0, ca_ok = 0, crl_ok = 0;
+    if (ssl_populate_ctx(new_ctx, cfg, &cert_ok, &mtls_mode, &ca_ok, &crl_ok) != 0) {
+        SSL_CTX_free(new_ctx);
+        return -1;
+    }
+    SSL_CTX *old_ctx = g_ssl_ctx;
+    g_ssl_ctx = new_ctx;
+    g_ssl_cert_loaded = cert_ok;
+    g_ssl_mtls_mode = mtls_mode;
+    g_ssl_mtls_ca_loaded = ca_ok;
+    g_ssl_crl_loaded = crl_ok;
+    if (old_ctx) SSL_CTX_free(old_ctx);
+    return 0;
+}
+
+int she_ssl_reload(const she_server_config_t *cfg) {
+    if (!cfg || !cfg->ssl_enabled) return 0;
+    SSL_CTX *candidate = ssl_create_base_ctx();
+    if (!candidate) return -1;
+
+    int prev_alpn = g_ssl_alpn_h2;
+    int cert_ok = 0, mtls_mode = 0, ca_ok = 0, crl_ok = 0;
+    if (ssl_populate_ctx(candidate, cfg, &cert_ok, &mtls_mode, &ca_ok, &crl_ok) != 0 || !cert_ok) {
+        SSL_CTX_free(candidate);
+        g_ssl_alpn_h2 = prev_alpn;
+        return -1;
+    }
+
+    SSL_CTX *old_ctx = g_ssl_ctx;
+    g_ssl_ctx = candidate;
+    g_ssl_alpn_h2 = cfg->http2_enabled ? 1 : 0;
+    g_ssl_cert_loaded = cert_ok;
+    g_ssl_mtls_mode = mtls_mode;
+    g_ssl_mtls_ca_loaded = ca_ok;
+    g_ssl_crl_loaded = crl_ok;
+    g_ssl_tls_reloads++;
+    /* OpenSSL reference-counts active SSL* handshakes/connections, so freeing old_ctx is safe */
+    if (old_ctx) SSL_CTX_free(old_ctx);
     return 0;
 }
 
@@ -292,6 +374,8 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 "  \"connection_encrypted\": %s,\n"
                 "  \"mtls_verify_mode\": \"%s\",\n"
                 "  \"mtls_ca_loaded\": %s,\n"
+                "  \"crl_loaded\": %s,\n"
+                "  \"tls_reloads\": %llu,\n"
                 "  \"connection_mtls_verified\": %s,\n"
                 "  \"tls_termination\": \"%s\",\n"
                 "  \"openssl_version\": \"%s\",\n"
@@ -311,6 +395,8 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 conn_tls ? "true" : "false",
                 verify_str,
                 g_ssl_mtls_ca_loaded ? "true" : "false",
+                g_ssl_crl_loaded ? "true" : "false",
+                (unsigned long long)g_ssl_tls_reloads,
                 con->mtls_verified ? "true" : "false",
                 listener_tls ? "native-openssl" : "external-https-reverse-proxy",
                 OpenSSL_version(OPENSSL_VERSION),

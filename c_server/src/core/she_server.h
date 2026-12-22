@@ -49,6 +49,7 @@ typedef struct {
     int proxy_enabled;
     char proxy_path[128];       /* e.g. "/proxy" or "/upstream" */
     char proxy_backend[128];    /* e.g. "127.0.0.1:3000" */
+    int proxy_pool_size;        /* 0 = disabled, default 16 idle upstream connections */
     
     /* Phase 4: Multi-Worker Process Model */
     int workers;                /* default: 1 */
@@ -59,6 +60,7 @@ typedef struct {
     char ssl_cert_file[256];
     char ssl_key_file[256];
     char ssl_client_ca_file[256]; /* Optional CA PEM file for mTLS client verification */
+    char ssl_crl_file[256];       /* Optional X.509 CRL PEM file for client cert revocation checks */
     int ssl_verify_client;        /* 0 = off, 1 = optional verify, 2 = require verified client cert */
     char ssl_require_spiffe_prefix[128]; /* Optional SPIFFE URI SAN prefix check */
     int auth_mtls_allow;          /* 0 = Basic Auth required, 1 = verified mTLS satisfies auth */

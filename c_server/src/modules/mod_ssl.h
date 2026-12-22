@@ -19,6 +19,7 @@ she_plugin_t *mod_ssl_plugin_init(void);
 
 SSL_CTX *she_ssl_get_context(void);
 int she_ssl_configure(const she_server_config_t *cfg);
+int she_ssl_reload(const she_server_config_t *cfg);
 int she_ssl_is_ready(void);
 int she_ssl_inspect_peer_certificate(she_server_t *srv, she_connection_t *con);
 

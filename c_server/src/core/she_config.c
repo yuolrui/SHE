@@ -100,6 +100,8 @@ int she_config_load_file(she_server_config_t *cfg, const char *filepath) {
             strncpy(cfg->proxy_path, val, sizeof(cfg->proxy_path) - 1);
         } else if (strcmp(key, "proxy.backend") == 0) {
             strncpy(cfg->proxy_backend, val, sizeof(cfg->proxy_backend) - 1);
+        } else if (strcmp(key, "proxy.pool-size") == 0) {
+            cfg->proxy_pool_size = atoi(val);
         } else if (strcmp(key, "ssl.enable") == 0) {
             cfg->ssl_enabled = atoi(val);
         } else if (strcmp(key, "ssl.tls-port") == 0) {
@@ -110,6 +112,8 @@ int she_config_load_file(she_server_config_t *cfg, const char *filepath) {
             snprintf(cfg->ssl_key_file, sizeof(cfg->ssl_key_file), "%s", val);
         } else if (strcmp(key, "ssl.client-ca") == 0) {
             snprintf(cfg->ssl_client_ca_file, sizeof(cfg->ssl_client_ca_file), "%s", val);
+        } else if (strcmp(key, "ssl.crl-file") == 0) {
+            snprintf(cfg->ssl_crl_file, sizeof(cfg->ssl_crl_file), "%s", val);
         } else if (strcmp(key, "ssl.verify-client") == 0) {
             cfg->ssl_verify_client = atoi(val);
         } else if (strcmp(key, "ssl.require-spiffe-prefix") == 0) {

@@ -555,6 +555,7 @@ she_server_t *she_server_init(const she_server_config_t *cfg) {
         srv->config.fastcgi_enabled = 1;
         strcpy(srv->config.fastcgi_path, "/fastcgi");
         srv->config.fastcgi_backend[0] = '\0';
+        srv->config.proxy_pool_size = 16;
         srv->config.http2_enabled = 1;
     }
     
@@ -912,9 +913,23 @@ int she_server_hot_reload_config(she_server_t *srv, const char *conf_path) {
         srv->config.max_keepalive_requests = updated.max_keepalive_requests;
         srv->config.deflate_enabled = updated.deflate_enabled;
         srv->config.deflate_min_size = updated.deflate_min_size;
+        srv->config.proxy_pool_size = updated.proxy_pool_size;
         srv->config.security_cfg = updated.security_cfg;
         if (srv->security) {
             srv->security->config = updated.security_cfg;
+        }
+        if (srv->tls_active && updated.ssl_enabled) {
+            if (she_ssl_reload(&updated) == 0) {
+                snprintf(srv->config.ssl_cert_file, sizeof(srv->config.ssl_cert_file), "%s", updated.ssl_cert_file);
+                snprintf(srv->config.ssl_key_file, sizeof(srv->config.ssl_key_file), "%s", updated.ssl_key_file);
+                snprintf(srv->config.ssl_client_ca_file, sizeof(srv->config.ssl_client_ca_file), "%s", updated.ssl_client_ca_file);
+                snprintf(srv->config.ssl_crl_file, sizeof(srv->config.ssl_crl_file), "%s", updated.ssl_crl_file);
+                srv->config.ssl_verify_client = updated.ssl_verify_client;
+                snprintf(srv->config.ssl_require_spiffe_prefix, sizeof(srv->config.ssl_require_spiffe_prefix), "%s", updated.ssl_require_spiffe_prefix);
+                srv->config.auth_mtls_allow = updated.auth_mtls_allow;
+            } else {
+                fprintf(stderr, "[WARN] SIGHUP TLS reload failed; keeping active SSL_CTX\n");
+            }
         }
     }
     she_stats_inc_reload(srv, time(NULL));

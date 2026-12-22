@@ -146,12 +146,14 @@ def write_test_conf(tmp_dir: str, port: int, extra_lines: list[str], bind_ip: st
         "ssl.cert",
         "ssl.key",
         "ssl.client-ca",
+        "ssl.crl-file",
         "ssl.verify-client",
         "ssl.require-spiffe-prefix",
         "auth.mtls-allow",
         "proxy.enable",
         "proxy.path",
         "proxy.backend",
+        "proxy.pool-size",
         "fastcgi.enable",
         "fastcgi.path",
         "fastcgi.backend",
@@ -1948,6 +1950,310 @@ def test_http2_upstream_proxy_and_fastcgi(tmp_dir: str) -> None:
     print("  [PASS] HTTP/2 async Reverse Proxy & FastCGI 1.0 over h2c & TLS ALPN h2 (GET/POST DATA, reuse & 502 recovery)")
 
 
+def test_proxy_chunked_and_keepalive_pool(tmp_dir: str) -> None:
+    expected_chunked_body = b"chunk-alpha|0\r\n\r\n|chunk-beta"
+    conn_counter = {"accepted": 0, "requests": 0}
+    conn_lock = threading.Lock()
+
+    class ChunkedKeepAliveHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def setup(self) -> None:
+            super().setup()
+            with conn_lock:
+                conn_counter["accepted"] += 1
+
+        def do_GET(self) -> None:
+            with conn_lock:
+                conn_counter["requests"] += 1
+                req_num = conn_counter["requests"]
+
+            if self.path == "/close-after-ok":
+                body = b'{"close_after":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                # Intentionally omit Connection: close on response #1 to test stale-socket retry
+                # if server closes immediately after returning headers/body on /force-drop
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                self.close_connection = True
+                return
+
+            part1 = b"chunk-alpha|"
+            part2 = b"0\r\n\r\n"
+            part3 = b"|chunk-beta"
+            chunked_wire = (
+                f"{len(part1):x};ext=1\r\n".encode("ascii") + part1 + b"\r\n"
+                + f"{len(part2):x}\r\n".encode("ascii") + part2 + b"\r\n"
+                + f"{len(part3):x}\r\n".encode("ascii") + part3 + b"\r\n"
+                + b"0\r\nX-Trailer: verified\r\n\r\n"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("X-Req-Seq", str(req_num))
+            self.end_headers()
+            self.wfile.write(chunked_wire)
+            self.wfile.flush()
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ChunkedKeepAliveHandler)
+    up_port = upstream.server_address[1]
+    t = threading.Thread(target=upstream.serve_forever, daemon=True)
+    t.start()
+
+    http_port = pick_free_port()
+    conf = write_test_conf(
+        tmp_dir,
+        http_port,
+        [
+            "http2.enable = 1",
+            "proxy.enable = 1",
+            'proxy.path = "/proxy"',
+            f'proxy.backend = "127.0.0.1:{up_port}"',
+            "proxy.pool-size = 4",
+        ],
+    )
+    proc = start_she(conf, http_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+
+    try:
+        # 1. Two sequential HTTP/1.1 requests must decode chunked body into Content-Length AND reuse upstream TCP socket
+        c1, h1, b1 = raw_http_request(
+            http_port,
+            f"GET /proxy/chunked-1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c1, 200, "chunked upstream req 1 returns 200")
+        assert_eq(b1, expected_chunked_body, "chunked upstream req 1 decoded byte-for-byte including embedded 0\\r\\n\\r\\n")
+        assert "transfer-encoding" not in h1, "Transfer-Encoding stripped after decoding"
+        assert_eq(int(h1.get("content-length", "-1")), len(expected_chunked_body), "exact decoded Content-Length emitted")
+
+        c2, h2, b2 = raw_http_request(
+            http_port,
+            f"GET /proxy/chunked-2 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c2, 200, "chunked upstream req 2 returns 200")
+        assert_eq(b2, expected_chunked_body, "chunked upstream req 2 decoded byte-for-byte")
+        assert "transfer-encoding" not in h2, "Transfer-Encoding stripped on req 2"
+
+        # 2. HTTP/2 (h2c) proxying a chunked HTTP/1.1 upstream works cleanly (RFC 9113 forbids transfer-encoding)
+        with socket.create_connection(("127.0.0.1", http_port), timeout=5) as s_h2c:
+            s_h2c.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            s_h2c.sendall(h2_pack_frame(0x04, 0x00, 0, b""))
+            seen_s = seen_a = False
+            while not (seen_s and seen_a):
+                ft, ff, sid, _ = h2_read_frame(s_h2c)
+                if ft == 0x04 and sid == 0 and (ff & 0x01) == 0:
+                    seen_s = True
+                    s_h2c.sendall(h2_pack_frame(0x04, 0x01, 0, b""))
+                elif ft == 0x04 and sid == 0 and (ff & 0x01) == 1:
+                    seen_a = True
+            s_h2c.sendall(
+                h2_pack_frame(0x01, 0x05, 1, hpack_encode_get_headers("/proxy/chunked-h2", f"127.0.0.1:{http_port}", auth=auth_hdr))
+            )
+            st_h2, b_h2 = h2_collect_stream_response(s_h2c, 1)
+            assert_eq(st_h2, "200", "h2c proxying chunked HTTP/1.1 upstream returns 200")
+            assert_eq(b_h2, expected_chunked_body, "h2c chunked upstream decoded verbatim")
+
+        # 3. Verify upstream Keep-Alive pool actually reused TCP socket (3 requests on 1 accepted connection!)
+        c_st, _, b_st = raw_http_request(
+            http_port,
+            f"GET /proxy-status?json=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_st, 200, "GET /proxy-status?json=1 returns 200")
+        j_st = json.loads(b_st.decode("utf-8"))
+        assert j_st["chunked_decoded"] >= 3, f"expected >=3 chunked_decoded, got {j_st}"
+        assert j_st["pool_hits"] >= 2, f"expected >=2 upstream pool_hits, got {j_st}"
+        assert_eq(conn_counter["accepted"], 1, f"expected single reused upstream TCP connection, got {conn_counter}")
+
+        # 4. Stale pooled socket recovery when upstream unexpectedly closes after responding
+        c_drop1, _, _ = raw_http_request(
+            http_port,
+            f"GET /proxy/close-after-ok HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_drop1, 200, "close-after-ok req 1 returns 200")
+        time.sleep(0.05)
+        c_drop2, _, b_drop2 = raw_http_request(
+            http_port,
+            f"GET /proxy/chunked-after-drop HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_drop2, 200, "proxy auto-recovers from closed pooled socket on idempotent GET")
+        assert_eq(b_drop2, expected_chunked_body, "recovered GET decoded chunked payload verbatim")
+    finally:
+        stop_proc(proc)
+        upstream.shutdown()
+        upstream.server_close()
+
+    print("  [PASS] Reverse proxy RFC 9112 chunked decoding (HTTP/1.1 & h2c), Keep-Alive upstream pool & stale-socket recovery")
+
+
+def test_openssl_crl_and_sighup_tls_reload(tmp_dir: str) -> None:
+    ca_dir = os.path.join(tmp_dir, "crl_ca")
+    os.makedirs(ca_dir, exist_ok=True)
+    with open(os.path.join(ca_dir, "index.txt"), "w", encoding="ascii") as f:
+        f.write("")
+    with open(os.path.join(ca_dir, "serial"), "w", encoding="ascii") as f:
+        f.write("1000\n")
+    with open(os.path.join(ca_dir, "crlnumber"), "w", encoding="ascii") as f:
+        f.write("0100\n")
+
+    ca_key = os.path.join(ca_dir, "ca_key.pem")
+    ca_cert = os.path.join(ca_dir, "ca_cert.pem")
+    ca_cnf = os.path.join(ca_dir, "openssl_ca.cnf")
+    crl_path = os.path.join(ca_dir, "ca.crl.pem")
+
+    with open(ca_cnf, "w", encoding="ascii") as f:
+        f.write(
+            f"""[ ca ]
+default_ca = CA_default
+
+[ CA_default ]
+dir               = {ca_dir}
+database          = $dir/index.txt
+new_certs_dir     = $dir
+certificate       = {ca_cert}
+serial            = $dir/serial
+crlnumber         = $dir/crlnumber
+private_key       = {ca_key}
+default_md        = sha256
+default_days      = 2
+default_crl_days  = 2
+policy            = policy_loose
+unique_subject    = no
+
+[ policy_loose ]
+commonName = supplied
+
+[ client_ext ]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature
+extendedKeyUsage = clientAuth
+"""
+        )
+
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-keyout", ca_key, "-out", ca_cert, "-days", "2", "-nodes",
+            "-subj", "/CN=SHE-CRL-Test-CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+    def sign_client(name: str) -> tuple[str, str]:
+        key = os.path.join(ca_dir, f"{name}_key.pem")
+        csr = os.path.join(ca_dir, f"{name}.csr")
+        cert = os.path.join(ca_dir, f"{name}_cert.pem")
+        subprocess.run(
+            [
+                "openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-keyout", key, "-out", csr, "-nodes", "-subj", f"/CN={name}",
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            [
+                "openssl", "ca", "-batch", "-config", ca_cnf,
+                "-extensions", "client_ext", "-in", csr, "-out", cert,
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return cert, key
+
+    good_cert, good_key = sign_client("crl-good")
+    rev_cert, rev_key = sign_client("crl-revoke")
+    srv_cert, srv_key = generate_self_signed_cert(tmp_dir)
+
+    # Generate initial empty CRL
+    subprocess.run(
+        ["openssl", "ca", "-config", ca_cnf, "-gencrl", "-out", crl_path],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+    http_port = pick_free_port()
+    tls_port = pick_free_port()
+    conf = write_test_conf(
+        tmp_dir,
+        http_port,
+        [
+            "ssl.enable = 1",
+            f"ssl.tls-port = {tls_port}",
+            f'ssl.cert = "{srv_cert}"',
+            f'ssl.key = "{srv_key}"',
+            f'ssl.client-ca = "{ca_cert}"',
+            f'ssl.crl-file = "{crl_path}"',
+            "ssl.verify-client = 2",
+            "auth.mtls-allow = 1",
+        ],
+    )
+    proc = start_she(
+        conf,
+        http_port,
+        tls_port=tls_port,
+        env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS},
+    )
+
+    def mtls_get_ssl_status(client_cert: str, client_key: str) -> dict:
+        ctx = ssl.create_default_context(cafile=srv_cert)
+        ctx.load_cert_chain(certfile=client_cert, keyfile=client_key)
+        with socket.create_connection(("127.0.0.1", tls_port), timeout=4) as raw_s:
+            with ctx.wrap_socket(raw_s, server_hostname="127.0.0.1") as ss:
+                ss.sendall(b"GET /ssl-status?json=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                code, _, body = read_http_response(ss)
+                assert_eq(code, 200, "mTLS /ssl-status?json=1 returns 200")
+                return json.loads(body.decode("utf-8"))
+
+    try:
+        # 1. Before revocation: both good and to-be-revoked certs succeed; crl_loaded=True, tls_reloads=0
+        j_init = mtls_get_ssl_status(rev_cert, rev_key)
+        assert_eq(j_init["crl_loaded"], True, "ssl-status reports crl_loaded True")
+        assert_eq(j_init["tls_reloads"], 0, "initial tls_reloads == 0")
+
+        # 2. Revoke rev_cert and regenerate CRL in place, then SIGHUP running ./she (zero restart)
+        subprocess.run(
+            ["openssl", "ca", "-config", ca_cnf, "-revoke", rev_cert],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["openssl", "ca", "-config", ca_cnf, "-gencrl", "-out", crl_path],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        proc.send_signal(signal.SIGHUP)
+        time.sleep(0.25)
+
+        j_after = mtls_get_ssl_status(good_cert, good_key)
+        assert_eq(j_after["crl_loaded"], True, "post-SIGHUP crl_loaded stays True")
+        assert j_after["tls_reloads"] >= 1, f"expected tls_reloads >= 1 after SIGHUP, got {j_after}"
+
+        rev_rejected = False
+        try:
+            mtls_get_ssl_status(rev_cert, rev_key)
+        except (ssl.SSLError, OSError):
+            rev_rejected = True
+        assert rev_rejected, "revoked client cert must be rejected immediately after SIGHUP CRL reload"
+
+        # 3. Atomic rollback check: point ssl.cert to missing file, SIGHUP must keep active SSL_CTX serving good_cert
+        with open(conf, "r", encoding="utf-8") as cf:
+            orig_conf_txt = cf.read()
+        with open(conf, "w", encoding="utf-8") as cf:
+            cf.write(orig_conf_txt.replace(srv_cert, "/nonexistent/broken_she_cert.pem"))
+        proc.send_signal(signal.SIGHUP)
+        time.sleep(0.25)
+
+        j_rollback = mtls_get_ssl_status(good_cert, good_key)
+        assert_eq(j_rollback["cert_loaded"], True, "failed SIGHUP TLS reload keeps previous working SSL_CTX active")
+    finally:
+        stop_proc(proc)
+
+    print("  [PASS] OpenSSL X.509 CRL revocation & zero-downtime SIGHUP atomic TLS/CRL reload with rollback")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SHE E2E Security & Protocol Regression Suite")
     parser.add_argument("--studio-url", default="", help="Optional Studio Express URL (e.g. http://127.0.0.1:3000)")
@@ -1969,6 +2275,8 @@ def main() -> int:
         test_http2_h2c_and_alpn_tls(tmp_dir)
         test_real_openssl_mtls(tmp_dir)
         test_http2_upstream_proxy_and_fastcgi(tmp_dir)
+        test_proxy_chunked_and_keepalive_pool(tmp_dir)
+        test_openssl_crl_and_sighup_tls_reload(tmp_dir)
         if args.studio_url:
             test_studio_control_plane(args.studio_url.rstrip("/"))
 

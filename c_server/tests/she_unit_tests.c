@@ -20,6 +20,7 @@
 #include "modules/mod_websocket.h"
 #include "modules/mod_fastcgi.h"
 #include "modules/mod_http2.h"
+#include "modules/mod_proxy.h"
 #include "modules/mod_nanocore.h"
 #include "modules/mod_neural_routing.h"
 #include "modules/mod_waveguide.h"
@@ -744,8 +745,63 @@ static void test_ssl_configuration_validation(void) {
     SHE_TEST_ASSERT(she_ssl_configure(&cfg) != 0 && she_ssl_is_ready() == 0,
                     "she_ssl_configure fails cleanly when cert/key files are missing");
 
+    /* she_ssl_reload must fail cleanly on invalid cert/CRL paths without crashing */
+    SSL_CTX *ctx_before = she_ssl_get_context();
+    SHE_TEST_ASSERT(ctx_before != NULL, "OpenSSL base SSL_CTX exists before reload check");
+    SHE_TEST_ASSERT(she_ssl_reload(&cfg) != 0 && she_ssl_get_context() == ctx_before,
+                    "she_ssl_reload rolls back cleanly and preserves previous SSL_CTX on invalid cert");
+
     she_plugins_cleanup(srv);
     free(srv);
+}
+
+static void test_proxy_chunked_decoder(void) {
+    she_buffer_t *out = she_buffer_init_size(256);
+    SHE_TEST_ASSERT(out != NULL, "allocate chunked decoder output buffer");
+
+    /* 1. Multi-chunk payload with chunk extension, embedded '0\r\n\r\n', and trailer */
+    const char *chunk_ok =
+        "5;ext=1\r\nhello\r\n"
+        "b\r\n 0\r\n\r\nworld\r\n"
+        "0\r\n"
+        "X-Checksum: abc123\r\n"
+        "\r\n";
+    int rc_ok = she_proxy_decode_chunked(chunk_ok, strlen(chunk_ok), out, 4096);
+    SHE_TEST_ASSERT(rc_ok == 1, "valid multi-chunk + extension + embedded 0\\r\\n\\r\\n + trailer decodes completely");
+    SHE_TEST_ASSERT(she_buffer_len(out) == 16 &&
+                    memcmp(she_buffer_cstr(out), "hello 0\r\n\r\nworld", 16) == 0,
+                    "decoded chunked bytes match exact expected payload");
+
+    /* 2. Truncated chunk returns 0 (need more bytes) */
+    const char *chunk_inc = "6\r\nabc";
+    SHE_TEST_ASSERT(she_proxy_decode_chunked(chunk_inc, strlen(chunk_inc), out, 4096) == 0,
+                    "truncated chunk returns incomplete (0)");
+
+    /* 3. Embedded 0\r\n\r\n without terminating zero-chunk returns 0, NOT 1 */
+    const char *chunk_emb_inc = "7\r\n0\r\n\r\nxy";
+    SHE_TEST_ASSERT(she_proxy_decode_chunked(chunk_emb_inc, strlen(chunk_emb_inc), out, 4096) == 0,
+                    "embedded 0\\r\\n\\r\\n inside data chunk does not prematurely complete decoding");
+
+    /* 4. Invalid hex size or bad CRLF delimiter rejected with -1 */
+    const char *chunk_bad_hex = "ZZ\r\nab\r\n0\r\n\r\n";
+    SHE_TEST_ASSERT(she_proxy_decode_chunked(chunk_bad_hex, strlen(chunk_bad_hex), out, 4096) == -1,
+                    "invalid hex chunk size rejected with -1");
+    const char *chunk_bad_crlf = "3\r\nabcXX0\r\n\r\n";
+    SHE_TEST_ASSERT(she_proxy_decode_chunked(chunk_bad_crlf, strlen(chunk_bad_crlf), out, 4096) == -1,
+                    "missing CRLF after chunk payload rejected with -1");
+
+    /* 5. Oversized chunk exceeds max_bytes -> rejected with -1 */
+    const char *chunk_big = "10\r\n0123456789abcdef\r\n0\r\n\r\n";
+    SHE_TEST_ASSERT(she_proxy_decode_chunked(chunk_big, strlen(chunk_big), out, 8) == -1,
+                    "chunk exceeding max_bytes rejected with -1");
+
+    /* 6. Empty zero-chunk with no trailers decodes cleanly to length 0 */
+    const char *chunk_empty = "0\r\n\r\n";
+    SHE_TEST_ASSERT(she_proxy_decode_chunked(chunk_empty, strlen(chunk_empty), out, 4096) == 1 &&
+                    she_buffer_len(out) == 0,
+                    "empty zero-chunk decodes to 0-byte payload");
+
+    she_buffer_free(out);
 }
 
 static void test_ipv6_addressing_and_host_validation(void) {
@@ -1167,6 +1223,7 @@ int main(void) {
     test_websocket_rfc6455_and_shared_stats();
     test_fastcgi_protocol_and_cgi_parser();
     test_http2_hpack_huffman_and_framing();
+    test_proxy_chunked_decoder();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }

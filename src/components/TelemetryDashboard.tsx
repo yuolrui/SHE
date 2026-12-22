@@ -98,6 +98,8 @@ interface SslStatusSnapshot {
   connection_encrypted: boolean;
   mtls_verify_mode?: string;
   mtls_ca_loaded?: boolean;
+  crl_loaded?: boolean;
+  tls_reloads?: number;
   connection_mtls_verified?: boolean;
   tls_termination: string;
   openssl_version: string;
@@ -2908,7 +2910,7 @@ export const TelemetryDashboard: React.FC = () => {
           </div>
           <div className="text-[11px] font-mono text-slate-400 truncate">
             {sslStatus
-              ? `${sslStatus.min_tls_version}-${sslStatus.max_tls_version} · ALPN ${sslStatus.alpn_protocols?.[0] ?? 'http/1.1'} · mTLS ${mtls?.verify_client_mode ?? sslStatus.mtls_verify_mode ?? 'off'} (${mtls ? mtls.certs_verified : 0})`
+              ? `${sslStatus.min_tls_version}-${sslStatus.max_tls_version} · ALPN ${sslStatus.alpn_protocols?.[0] ?? 'http/1.1'} · mTLS ${mtls?.verify_client_mode ?? sslStatus.mtls_verify_mode ?? 'off'} (${mtls ? mtls.certs_verified : 0})${sslStatus.crl_loaded ? ' · CRL' : ''}${sslStatus.tls_reloads ? ` · ${sslStatus.tls_reloads} reload` : ''}`
               : mtls
                 ? `mTLS ${mtls.verify_client_mode} · ${mtls.certs_rejected} rejected`
                 : 'Awaiting OpenSSL...'}

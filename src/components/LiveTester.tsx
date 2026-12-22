@@ -157,7 +157,7 @@ const PRESETS = [
     method: 'GET',
     path: '/proxy-status?json=1',
     headers: {},
-    desc: 'mod_proxy non-blocking epoll gateway diagnostics, active upstream sessions, and error counters.',
+    desc: 'mod_proxy non-blocking epoll gateway diagnostics, Keep-Alive upstream pool hits/idle sockets, RFC 9112 chunked decoder count, and errors.',
   },
   {
     name: 'WebSocket 101 Upgrade (mod_websocket)',
@@ -186,7 +186,7 @@ const PRESETS = [
     method: 'GET',
     path: '/ssl-status?json=1',
     headers: {},
-    desc: 'mod_ssl OpenSSL 3.0 context status, native TLS listener state, TLS 1.3 ciphers, and ALPN h2 / http/1.1 negotiation.',
+    desc: 'mod_ssl OpenSSL 3.0 context status, native TLS listener, X.509 CRL revocation state, atomic SIGHUP TLS reload count, and ALPN h2 / http/1.1.',
   },
   {
     name: 'HTTP/2 Engine Telemetry (/h2-status)',

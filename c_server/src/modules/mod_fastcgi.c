@@ -893,7 +893,7 @@ static she_handler_t mod_fastcgi_subrequest_start(she_server_t *srv, she_connect
     if (she_fdevent_register(srv->ev, ufd, fcgi_fdevent_handler, ctx) != 0) {
         fcgi_free_ctx(ctx);
         she_stats_inc_fcgi_err(srv);
-        con->keep_alive = 0;
+        if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
         she_stats_inc_status(srv, 502);
         con->state = SHE_CON_STATE_RESPONSE_START;
