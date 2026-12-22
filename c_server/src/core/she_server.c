@@ -941,6 +941,7 @@ int she_server_hot_reload_config(she_server_t *srv, const char *conf_path) {
             }
         }
     }
+    (void)she_accesslog_reopen();
     she_stats_inc_reload(srv, time(NULL));
     return loaded;
 }

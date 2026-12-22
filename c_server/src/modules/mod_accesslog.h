@@ -5,4 +5,7 @@
 
 plugin_t *mod_accesslog_plugin_init(void);
 
+/* Reopen access log file descriptor cleanly for zero-downtime SIGHUP logrotate */
+int she_accesslog_reopen(void);
+
 #endif /* MOD_ACCESSLOG_H */

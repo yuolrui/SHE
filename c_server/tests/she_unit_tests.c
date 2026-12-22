@@ -999,6 +999,45 @@ static void test_if_match_and_ius_preconditions(void) {
                     "If-Unmodified-Since ignores malformed date per RFC 9110 §13.1.4");
 }
 
+static void test_http_parser_smuggling_and_rfc_hardening(void) {
+    she_http_request_t req;
+    she_http_request_init(&req);
+    size_t hlen = 0;
+
+    const char *r_nul = "GET /file%00.html HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    SHE_TEST_ASSERT(she_http_request_parse(&req, r_nul, strlen(r_nul), &hlen) == -1,
+                    "parser rejects percent-encoded NUL byte (%00) in URI");
+
+    she_http_request_reset(&req);
+    const char *r_ctl = "GET /file%0aevil HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    SHE_TEST_ASSERT(she_http_request_parse(&req, r_ctl, strlen(r_ctl), &hlen) == -1,
+                    "parser rejects percent-encoded control character (%0a) in URI");
+
+    she_http_request_reset(&req);
+    const char *r_ver = "GET / HTTP/1.1GARBAGE\r\nHost: 127.0.0.1\r\n\r\n";
+    SHE_TEST_ASSERT(she_http_request_parse(&req, r_ver, strlen(r_ver), &hlen) == -1,
+                    "parser rejects HTTP version with trailing garbage");
+
+    she_http_request_reset(&req);
+    const char *r_dup_host = "GET / HTTP/1.1\r\nHost: a.local\r\nHost: b.local\r\n\r\n";
+    SHE_TEST_ASSERT(she_http_request_parse(&req, r_dup_host, strlen(r_dup_host), &hlen) == -1,
+                    "parser rejects duplicate Host headers per RFC 9112 §3.2");
+
+    she_http_request_reset(&req);
+    const char *r_conn_close = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: upgrade, close\r\n\r\n";
+    SHE_TEST_ASSERT(she_http_request_parse(&req, r_conn_close, strlen(r_conn_close), &hlen) == 1 &&
+                    req.keep_alive == 0,
+                    "parser honors close token in comma-separated Connection header");
+
+    she_http_request_reset(&req);
+    const char *r_conn_ka = "GET / HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: upgrade, keep-alive\r\n\r\n";
+    SHE_TEST_ASSERT(she_http_request_parse(&req, r_conn_ka, strlen(r_conn_ka), &hlen) == 1 &&
+                    req.keep_alive == 1,
+                    "parser honors keep-alive token on HTTP/1.0");
+
+    she_http_request_free(&req);
+}
+
 static void test_ipv6_addressing_and_host_validation(void) {
     she_security_t *sec = she_security_init(NULL);
     SHE_TEST_ASSERT(sec != NULL, "init security context for IPv6 host check");
@@ -1437,6 +1476,7 @@ int main(void) {
     test_if_range_and_deflate_qvalue();
     test_unix_socket_backend_parsers();
     test_if_match_and_ius_preconditions();
+    test_http_parser_smuggling_and_rfc_hardening();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }

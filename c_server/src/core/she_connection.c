@@ -240,6 +240,8 @@ void she_generate_error_response(she_server_t *srv, she_connection_t *con, int s
         
     if (status == 429) {
         she_buffer_append_string(con->response_headers, "Retry-After: 1\r\n");
+    } else if (status == 405) {
+        she_buffer_append_string(con->response_headers, "Allow: GET, HEAD, OPTIONS\r\n");
     }
     
     /* Inject SHE security headers */
@@ -505,6 +507,33 @@ int she_connection_run_security_checks(she_server_t *srv, she_connection_t *con)
 int she_connection_serve_static_response(she_server_t *srv, she_connection_t *con) {
     if (!srv || !con) return -1;
 
+    if (con->request.method == SHE_HTTP_METHOD_OPTIONS) {
+        char opt_date[64];
+        she_get_http_date(time(NULL), opt_date, sizeof(opt_date));
+        con->http_status = 204;
+        she_update_stats_status(srv, 204);
+        she_buffer_reset(con->response_headers);
+        she_chunkqueue_reset(con->write_queue);
+        she_buffer_append_printf(con->response_headers,
+            "HTTP/1.1 204 No Content\r\n"
+            "Date: %s\r\n"
+            "Server: %s\r\n"
+            "Allow: GET, HEAD, OPTIONS\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Length: 0\r\n",
+            opt_date,
+            srv->config.server_tag);
+        if (srv->security) {
+            she_security_append_headers(srv->security, con);
+        }
+        she_buffer_append_printf(con->response_headers,
+            "Connection: %s\r\n\r\n",
+            con->keep_alive ? "keep-alive" : "close");
+        she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
+        con->state = SHE_CON_STATE_RESPONSE_START;
+        return 0;
+    }
+
     if (con->request.method != SHE_HTTP_METHOD_GET &&
         con->request.method != SHE_HTTP_METHOD_HEAD) {
         con->keep_alive = 0;
@@ -688,8 +717,27 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
 
             if (range_bad || range_len <= 0) {
                 close(file_fd);
-                she_generate_error_response(srv, con, 416);
+                con->http_status = 416;
                 she_update_stats_status(srv, 416);
+                she_buffer_reset(con->response_headers);
+                she_chunkqueue_reset(con->write_queue);
+                she_buffer_append_printf(con->response_headers,
+                    "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                    "Date: %s\r\n"
+                    "Server: %s\r\n"
+                    "Content-Range: bytes */%lld\r\n"
+                    "Accept-Ranges: bytes\r\n"
+                    "Content-Length: 0\r\n",
+                    cur_date,
+                    srv->config.server_tag,
+                    (long long)file_size);
+                if (srv->security) {
+                    she_security_append_headers(srv->security, con);
+                }
+                she_buffer_append_printf(con->response_headers,
+                    "Connection: %s\r\n\r\n",
+                    con->keep_alive ? "keep-alive" : "close");
+                she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
                 con->state = SHE_CON_STATE_RESPONSE_START;
                 return 0;
             }

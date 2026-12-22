@@ -2869,6 +2869,97 @@ def test_unix_domain_socket_proxy_and_fastcgi(tmp_dir: str) -> None:
     print("  [PASS] Unix Domain Socket (AF_UNIX) non-blocking upstreams for mod_proxy & mod_fastcgi")
 
 
+def test_parser_hardening_options_405_416_and_log_reopen(tmp_dir: str) -> None:
+    import signal
+
+    http_port = pick_free_port()
+    conf = write_test_conf(tmp_dir, http_port, [])
+    proc = start_she(conf, http_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+    log_path = os.path.join(C_SERVER_DIR, "logs", "access.log")
+    rot_path = os.path.join(C_SERVER_DIR, "logs", "access.log.e2e_rot")
+
+    try:
+        # 1. Parser hardening: %00 NUL byte, malformed HTTP version, duplicate Host
+        c_nul, _, _ = raw_http_request(
+            http_port,
+            b"GET /index%00.html HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_nul, 400, "percent-encoded NUL byte (%00) URI returns 400")
+
+        c_ver, _, _ = raw_http_request(
+            http_port,
+            b"GET / HTTP/1.1BAD\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_ver, 400, "malformed HTTP version suffix returns 400")
+
+        c_dup, _, _ = raw_http_request(
+            http_port,
+            b"GET / HTTP/1.1\r\nHost: a.local\r\nHost: b.local\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_dup, 400, "duplicate Host headers return 400")
+
+        # 2. OPTIONS -> 204 No Content with Allow header
+        c_opt, h_opt, b_opt = raw_http_request(
+            http_port,
+            b"OPTIONS /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_opt, 204, "OPTIONS /style.css returns 204 No Content")
+        assert_eq(b_opt, b"", "OPTIONS 204 returns empty body")
+        assert "GET" in h_opt.get("allow", "") and "OPTIONS" in h_opt.get("allow", ""), "OPTIONS 204 includes Allow header"
+        assert_eq(h_opt.get("accept-ranges", ""), "bytes", "OPTIONS 204 includes Accept-Ranges: bytes")
+
+        # 3. 405 Method Not Allowed includes mandatory Allow header
+        c_405, h_405, _ = raw_http_request(
+            http_port,
+            b"DELETE /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_405, 405, "DELETE /style.css returns 405 Method Not Allowed")
+        assert "GET" in h_405.get("allow", "") and "HEAD" in h_405.get("allow", ""), "405 includes Allow header"
+
+        # 4. 416 Range Not Satisfiable includes Content-Range: bytes */<size>
+        c_base, _, b_base = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_base, 200, "baseline GET /style.css returns 200")
+        c_416, h_416, b_416 = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=999999-1000000\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_416, 416, "out-of-bounds Range returns 416")
+        assert_eq(b_416, b"", "416 returns empty body")
+        assert_eq(h_416.get("content-range", ""), f"bytes */{len(b_base)}", "416 includes Content-Range: bytes */size")
+
+        # 5. Zero-downtime SIGHUP access.log rotation + quote escaping
+        if os.path.exists(rot_path):
+            os.unlink(rot_path)
+        if os.path.exists(log_path):
+            os.rename(log_path, rot_path)
+        proc.send_signal(signal.SIGHUP)
+        time.sleep(0.25)
+        c_log, _, _ = raw_http_request(
+            http_port,
+            b'GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: e2e-"rot"\r\nConnection: close\r\n\r\n',
+        )
+        assert_eq(c_log, 200, "request after SIGHUP log rotate returns 200")
+        deadline = time.time() + 2.0
+        found = False
+        while time.time() < deadline:
+            if os.path.exists(log_path):
+                with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+                    if 'e2e-\\"rot\\"' in lf.read():
+                        found = True
+                        break
+            time.sleep(0.05)
+        assert found, "SIGHUP must reopen logs/access.log and escape quotes in User-Agent"
+    finally:
+        stop_proc(proc)
+        if os.path.exists(rot_path):
+            os.unlink(rot_path)
+
+    print("  [PASS] Parser hardening (%00/ver/dup-Host), OPTIONS 204, 405 Allow, 416 Content-Range & SIGHUP log reopen")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SHE E2E Security & Protocol Regression Suite")
     parser.add_argument("--studio-url", default="", help="Optional Studio Express URL (e.g. http://127.0.0.1:3000)")
@@ -2898,6 +2989,7 @@ def main() -> int:
         test_if_range_deflate_qvalue_and_rewrite_query(tmp_dir)
         test_dirlisting_xss_symlink_and_412_preconditions(tmp_dir)
         test_unix_domain_socket_proxy_and_fastcgi(tmp_dir)
+        test_parser_hardening_options_405_416_and_log_reopen(tmp_dir)
         if args.studio_url:
             test_studio_control_plane(args.studio_url.rstrip("/"))
 

@@ -90,11 +90,21 @@ static int sanitize_path(const char *raw, size_t raw_len, she_buffer_t *out) {
             int h1 = hex_val(raw[i + 1]);
             int h2 = hex_val(raw[i + 2]);
             if (h1 >= 0 && h2 >= 0) {
-                char ch = (char)((h1 << 4) | h2);
-                she_buffer_append_char(decoded, ch);
+                unsigned char uch = (unsigned char)((h1 << 4) | h2);
+                /* Reject percent-encoded NUL bytes and ASCII control characters */
+                if (uch == 0x00 || uch < 0x20 || uch == 0x7f) {
+                    she_buffer_free(decoded);
+                    return -1;
+                }
+                she_buffer_append_char(decoded, (char)uch);
                 i += 2;
                 continue;
             }
+        }
+        unsigned char rc = (unsigned char)raw[i];
+        if (rc == 0x00 || rc < 0x20 || rc == 0x7f) {
+            she_buffer_free(decoded);
+            return -1;
         }
         she_buffer_append_char(decoded, raw[i]);
     }
@@ -210,6 +220,25 @@ static void parse_range_header(she_http_request_t *req, const char *val) {
     }
 }
 
+static int header_has_token(const char *hdr_val, const char *token) {
+    if (!hdr_val || !token || !*token) return 0;
+    size_t tlen = strlen(token);
+    const char *p = hdr_val;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if ((size_t)(end - start) == tlen && strncasecmp(start, token, tlen) == 0) {
+            return 1;
+        }
+        if (*p == ',') p++;
+    }
+    return 0;
+}
+
 int she_http_request_parse(she_http_request_t *req, const char *raw_data, size_t len, size_t *header_len) {
     if (!req || !raw_data || len == 0) return 0;
     
@@ -243,82 +272,90 @@ int she_http_request_parse(she_http_request_t *req, const char *raw_data, size_t
     
     /* 1. Parse Request Line */
     const char *p = raw_data;
-    const char *line_end = strchr(p, '\n');
+    const char *buf_limit = end + eol_size;
+    const char *line_end = (const char *)memchr(p, '\n', (size_t)(buf_limit - p));
     if (!line_end || line_end > end) return -1;
     
     /* Method */
-    if (strncmp(p, "GET ", 4) == 0) {
+    if (line_end - p >= 4 && strncmp(p, "GET ", 4) == 0) {
         req->method = SHE_HTTP_METHOD_GET;
         p += 4;
-    } else if (strncmp(p, "HEAD ", 5) == 0) {
+    } else if (line_end - p >= 5 && strncmp(p, "HEAD ", 5) == 0) {
         req->method = SHE_HTTP_METHOD_HEAD;
         p += 5;
-    } else if (strncmp(p, "POST ", 5) == 0) {
+    } else if (line_end - p >= 5 && strncmp(p, "POST ", 5) == 0) {
         req->method = SHE_HTTP_METHOD_POST;
         p += 5;
-    } else if (strncmp(p, "PUT ", 4) == 0) {
+    } else if (line_end - p >= 4 && strncmp(p, "PUT ", 4) == 0) {
         req->method = SHE_HTTP_METHOD_PUT;
         p += 4;
-    } else if (strncmp(p, "DELETE ", 7) == 0) {
+    } else if (line_end - p >= 7 && strncmp(p, "DELETE ", 7) == 0) {
         req->method = SHE_HTTP_METHOD_DELETE;
         p += 7;
-    } else if (strncmp(p, "OPTIONS ", 8) == 0) {
+    } else if (line_end - p >= 8 && strncmp(p, "OPTIONS ", 8) == 0) {
         req->method = SHE_HTTP_METHOD_OPTIONS;
         p += 8;
     } else {
         req->method = SHE_HTTP_METHOD_UNSUPPORTED;
-        const char *sp = strchr(p, ' ');
-        if (!sp || sp > line_end) return -1;
+        const char *sp = (const char *)memchr(p, ' ', (size_t)(line_end - p));
+        if (!sp) return -1;
         p = sp + 1;
     }
     
-    while (*p == ' ') p++;
+    while (p < line_end && *p == ' ') p++;
     
     /* URI */
     const char *uri_start = p;
-    const char *uri_end = strchr(p, ' ');
-    if (!uri_end || uri_end > line_end) return -1;
+    const char *uri_end = (const char *)memchr(p, ' ', (size_t)(line_end - p));
+    if (!uri_end) return -1;
     
-    size_t uri_len = uri_end - uri_start;
+    size_t uri_len = (size_t)(uri_end - uri_start);
+    if (uri_len == 0) return -1;
     she_buffer_copy_string_len(req->uri_raw, uri_start, uri_len);
     
     /* Query string split */
-    const char *qmark = memchr(uri_start, '?', uri_len);
+    const char *qmark = (const char *)memchr(uri_start, '?', uri_len);
     if (qmark) {
-        size_t path_len = qmark - uri_start;
-        sanitize_path(uri_start, path_len, req->uri_path);
-        she_buffer_copy_string_len(req->uri_query, qmark + 1, (uri_start + uri_len) - (qmark + 1));
+        size_t path_len = (size_t)(qmark - uri_start);
+        if (sanitize_path(uri_start, path_len, req->uri_path) != 0) return -1;
+        she_buffer_copy_string_len(req->uri_query, qmark + 1, (size_t)((uri_start + uri_len) - (qmark + 1)));
     } else {
-        sanitize_path(uri_start, uri_len, req->uri_path);
+        if (sanitize_path(uri_start, uri_len, req->uri_path) != 0) return -1;
         she_buffer_reset(req->uri_query);
     }
     
     p = uri_end + 1;
-    while (*p == ' ') p++;
+    while (p < line_end && *p == ' ') p++;
     
-    /* Version */
-    if (strncmp(p, "HTTP/1.1", 8) == 0) {
-        req->version = SHE_HTTP_VERSION_1_1;
-        req->keep_alive = 1;
-    } else if (strncmp(p, "HTTP/1.0", 8) == 0) {
-        req->version = SHE_HTTP_VERSION_1_0;
-        req->keep_alive = 0;
+    /* Version (must terminate cleanly at CR or LF) */
+    size_t ver_avail = (size_t)(line_end - p);
+    if (ver_avail == 8 || (ver_avail == 9 && p[8] == '\r')) {
+        if (strncmp(p, "HTTP/1.1", 8) == 0) {
+            req->version = SHE_HTTP_VERSION_1_1;
+            req->keep_alive = 1;
+        } else if (strncmp(p, "HTTP/1.0", 8) == 0) {
+            req->version = SHE_HTTP_VERSION_1_0;
+            req->keep_alive = 0;
+        } else {
+            return -1;
+        }
     } else {
         return -1;
     }
     
     /* Move to headers */
     p = line_end + 1;
+    int seen_host = 0;
     
     /* 2. Parse Headers */
     while (p < end) {
-        if (*p == '\r' && *(p + 1) == '\n') { p += 2; break; }
+        if (p + 1 < buf_limit && *p == '\r' && *(p + 1) == '\n') { p += 2; break; }
         if (*p == '\n') { p += 1; break; }
         
-        const char *h_end = strchr(p, '\n');
-        if (!h_end || h_end > end + eol_size) break;
+        const char *h_end = (const char *)memchr(p, '\n', (size_t)(buf_limit - p));
+        if (!h_end || h_end > buf_limit) break;
         
-        const char *colon = memchr(p, ':', h_end - p);
+        const char *colon = (const char *)memchr(p, ':', (size_t)(h_end - p));
         if (!colon) {
             p = h_end + 1;
             continue;
@@ -328,7 +365,7 @@ int she_http_request_parse(she_http_request_t *req, const char *raw_data, size_t
             return -3; /* 431 Request Header Fields Too Large */
         }
 
-        size_t key_len = colon - p;
+        size_t key_len = (size_t)(colon - p);
         const char *val_start = colon + 1;
         while (val_start < h_end && (*val_start == ' ' || *val_start == '\t')) {
             val_start++;
@@ -341,18 +378,22 @@ int she_http_request_parse(she_http_request_t *req, const char *raw_data, size_t
         
         she_http_header_t *hdr = &req->headers[req->header_count++];
         she_buffer_copy_string_len(hdr->key, p, key_len);
-        she_buffer_copy_string_len(hdr->value, val_start, val_end - val_start);
+        she_buffer_copy_string_len(hdr->value, val_start, (size_t)(val_end - val_start));
         
         const char *k = she_buffer_cstr(hdr->key);
         const char *v = she_buffer_cstr(hdr->value);
         
         if (strcasecmp(k, "Connection") == 0) {
-            if (strcasecmp(v, "keep-alive") == 0) {
-                req->keep_alive = 1;
-            } else if (strcasecmp(v, "close") == 0) {
+            if (header_has_token(v, "close")) {
                 req->keep_alive = 0;
+            } else if (header_has_token(v, "keep-alive")) {
+                req->keep_alive = 1;
             }
         } else if (strcasecmp(k, "Host") == 0) {
+            if (seen_host) {
+                return -1; /* RFC 9112 §3.2: reject duplicate Host header */
+            }
+            seen_host = 1;
             she_buffer_copy_string(req->host, v);
         } else if (strcasecmp(k, "Content-Length") == 0) {
             long long cl_val = 0;
