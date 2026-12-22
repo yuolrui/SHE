@@ -18,6 +18,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <arpa/inet.h>
+#include <inttypes.h>
+#include <strings.h>
 
 #define SHE_READ_CHUNK_SIZE 4096
 #define SHE_MAX_REQUEST_BODY_BYTES (4 * 1024 * 1024)
@@ -203,16 +205,6 @@ static void she_get_http_date(time_t t, char *buf, size_t max) {
     strftime(buf, max, "%a, %d %b %Y %H:%M:%S GMT", &tm);
 }
 
-static time_t she_parse_http_date(const char *str) {
-    if (!str || !*str) return 0;
-    struct tm tm;
-    memset(&tm, 0, sizeof(tm));
-    if (strptime(str, "%a, %d %b %Y %H:%M:%S GMT", &tm) != NULL) {
-        return timegm(&tm);
-    }
-    return 0;
-}
-
 void she_generate_error_response(she_server_t *srv, she_connection_t *con, int status) {
     con->http_status = status;
     she_buffer_reset(con->response_headers);
@@ -261,6 +253,124 @@ void she_generate_error_response(she_server_t *srv, she_connection_t *con, int s
     if (con->request.method != SHE_HTTP_METHOD_HEAD) {
         she_chunkqueue_append_mem(con->write_queue, body, (size_t)body_len);
     }
+}
+
+void she_format_etag(uint64_t inode, uint64_t size, time_t mtime, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    snprintf(out, out_sz, "\"%" PRIx64 "-%" PRIx64 "-%" PRIx64 "\"",
+             inode, size, (uint64_t)mtime);
+}
+
+static void strip_weak_prefix(const char **p, size_t *len) {
+    if (*len >= 2 && (*p)[0] == 'W' && (*p)[1] == '/') {
+        *p += 2;
+        *len -= 2;
+    }
+}
+
+int she_etag_matches(const char *if_none_match, const char *etag) {
+    if (!if_none_match || !etag || etag[0] == '\0') return 0;
+
+    const char *tgt = etag;
+    size_t tgt_len = strlen(etag);
+    while (tgt_len > 0 && (*tgt == ' ' || *tgt == '\t')) { tgt++; tgt_len--; }
+    while (tgt_len > 0 && (tgt[tgt_len - 1] == ' ' || tgt[tgt_len - 1] == '\t')) { tgt_len--; }
+    strip_weak_prefix(&tgt, &tgt_len);
+    if (tgt_len == 0) return 0;
+
+    const char *p = if_none_match;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+
+        const char *start = p;
+        int in_quotes = 0;
+        while (*p != '\0') {
+            if (*p == '"') {
+                in_quotes = !in_quotes;
+            } else if (*p == ',' && !in_quotes) {
+                break;
+            }
+            p++;
+        }
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t len = (size_t)(end - start);
+        if (len == 1 && start[0] == '*') {
+            return 1;
+        }
+        const char *tok = start;
+        strip_weak_prefix(&tok, &len);
+        if (len == tgt_len && memcmp(tok, tgt, tgt_len) == 0) {
+            return 1;
+        }
+        if (*p == ',') p++;
+    }
+    return 0;
+}
+
+static int parse_http_month(const char *m) {
+    static const char *const months[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    for (int i = 0; i < 12; i++) {
+        if (strncmp(m, months[i], 3) == 0) return i;
+    }
+    return -1;
+}
+
+static int parse_fixed_digits(const char *s, int n) {
+    int val = 0;
+    for (int i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        val = val * 10 + (s[i] - '0');
+    }
+    return val;
+}
+
+int she_ims_not_modified(const char *ims_hdr, time_t file_mtime) {
+    if (!ims_hdr) return 0;
+    const char *p = ims_hdr;
+    while (*p == ' ' || *p == '\t') p++;
+
+    /* Strictly parse RFC 9110 IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT" (29 chars) */
+    const char *comma = strchr(p, ',');
+    if (!comma || (size_t)(comma - p) != 3) return 0;
+    p = comma + 1;
+    if (*p != ' ') return 0;
+    p++;
+    if (strlen(p) < 24) return 0;
+
+    int day = parse_fixed_digits(p, 2);
+    if (day < 1 || day > 31 || p[2] != ' ') return 0;
+    int mon = parse_http_month(p + 3);
+    if (mon < 0 || p[6] != ' ') return 0;
+    int year = parse_fixed_digits(p + 7, 4);
+    if (year < 1970 || p[11] != ' ') return 0;
+    int hour = parse_fixed_digits(p + 12, 2);
+    if (hour < 0 || hour > 23 || p[14] != ':') return 0;
+    int min = parse_fixed_digits(p + 15, 2);
+    if (min < 0 || min > 59 || p[17] != ':') return 0;
+    int sec = parse_fixed_digits(p + 18, 2);
+    if (sec < 0 || sec > 60 || strncmp(p + 20, " GMT", 4) != 0) return 0;
+
+    const char *tail = p + 24;
+    while (*tail == ' ' || *tail == '\t') tail++;
+    if (*tail != '\0') return 0;
+
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    tm.tm_mday = day;
+    tm.tm_mon = mon;
+    tm.tm_year = year - 1900;
+    tm.tm_hour = hour;
+    tm.tm_min = min;
+    tm.tm_sec = sec;
+
+    time_t ims_time = timegm(&tm);
+    if (ims_time == (time_t)-1) return 0;
+    return (file_mtime <= ims_time) ? 1 : 0;
 }
 
 int she_connection_run_security_checks(she_server_t *srv, she_connection_t *con) {
@@ -372,39 +482,6 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
         return 0;
     }
 
-    /* If-Modified-Since cache revalidation */
-    if (!she_buffer_is_empty(con->request.if_modified_since)) {
-        time_t if_mod = she_parse_http_date(she_buffer_cstr(con->request.if_modified_since));
-        if (if_mod > 0 && st.st_mtime <= if_mod) {
-            con->http_status = 304;
-            she_update_stats_status(srv, 304);
-            she_buffer_reset(con->response_headers);
-            she_chunkqueue_reset(con->write_queue);
-
-            char date_buf[64];
-            she_get_http_date(time(NULL), date_buf, sizeof(date_buf));
-
-            she_buffer_append_printf(con->response_headers,
-                "HTTP/1.1 304 Not Modified\r\n"
-                "Date: %s\r\n"
-                "Server: %s\r\n",
-                date_buf,
-                srv->config.server_tag);
-
-            if (srv->security) {
-                she_security_append_headers(srv->security, con);
-            }
-
-            she_buffer_append_printf(con->response_headers,
-                "Connection: %s\r\n\r\n",
-                con->keep_alive ? "keep-alive" : "close");
-
-            she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
-            con->state = SHE_CON_STATE_RESPONSE_START;
-            return 0;
-        }
-    }
-
     int file_fd = open(full_path, O_RDONLY);
     if (file_fd < 0) {
         she_generate_error_response(srv, con, 403);
@@ -457,17 +534,57 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
         is_range = 1;
     }
 
+    char cur_date[64], mod_date[64], etag[96];
+    she_get_http_date(time(NULL), cur_date, sizeof(cur_date));
+    she_get_http_date(st.st_mtime, mod_date, sizeof(mod_date));
+    she_format_etag((uint64_t)st.st_ino, (uint64_t)file_size, st.st_mtime, etag, sizeof(etag));
+    const char *mime = she_mime_type_get(full_path);
+
+    /* RFC 9110 conditional request evaluation (before disk read / gzip) */
+    if (!is_range && (con->request.method == SHE_HTTP_METHOD_GET ||
+                      con->request.method == SHE_HTTP_METHOD_HEAD)) {
+        const char *inm = she_http_request_get_header(&con->request, "If-None-Match");
+        const char *ims = she_http_request_get_header(&con->request, "If-Modified-Since");
+        int not_modified = 0;
+        if (inm && inm[0] != '\0') {
+            not_modified = she_etag_matches(inm, etag);
+        } else if (ims && ims[0] != '\0') {
+            not_modified = she_ims_not_modified(ims, st.st_mtime);
+        }
+        if (not_modified) {
+            close(file_fd);
+            con->http_status = 304;
+            she_update_stats_status(srv, 304);
+            she_buffer_reset(con->response_headers);
+            she_chunkqueue_reset(con->write_queue);
+            she_buffer_append_printf(con->response_headers,
+                "HTTP/1.1 304 Not Modified\r\n"
+                "Date: %s\r\n"
+                "Server: %s\r\n"
+                "ETag: %s\r\n"
+                "Last-Modified: %s\r\n",
+                cur_date,
+                srv->config.server_tag,
+                etag,
+                mod_date);
+            if (srv->security) {
+                she_security_append_headers(srv->security, con);
+            }
+            she_buffer_append_printf(con->response_headers,
+                "Connection: %s\r\n\r\n",
+                con->keep_alive ? "keep-alive" : "close");
+            she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
+            con->state = SHE_CON_STATE_RESPONSE_START;
+            return 0;
+        }
+    }
+
     int status_code = is_range ? 206 : 200;
     con->http_status = status_code;
     she_update_stats_status(srv, status_code);
 
     she_buffer_reset(con->response_headers);
     she_chunkqueue_reset(con->write_queue);
-
-    char cur_date[64], mod_date[64];
-    she_get_http_date(time(NULL), cur_date, sizeof(cur_date));
-    she_get_http_date(st.st_mtime, mod_date, sizeof(mod_date));
-    const char *mime = she_mime_type_get(full_path);
 
     /* Dynamic Gzip Compression (mod_deflate) */
     const char *accept_encoding = she_http_request_get_header(&con->request, "Accept-Encoding");
@@ -498,12 +615,14 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
                         "Content-Encoding: gzip\r\n"
                         "Vary: Accept-Encoding\r\n"
                         "Content-Length: %zu\r\n"
+                        "ETag: %s\r\n"
                         "Last-Modified: %s\r\n"
                         "Accept-Ranges: bytes\r\n",
                         cur_date,
                         srv->config.server_tag,
                         mime,
                         gz_len,
+                        etag,
                         mod_date);
 
                     if (srv->security) {
@@ -543,6 +662,7 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
             "Content-Type: %s\r\n"
             "Content-Length: %lld\r\n"
             "Content-Range: bytes %lld-%lld/%lld\r\n"
+            "ETag: %s\r\n"
             "Last-Modified: %s\r\n"
             "Accept-Ranges: bytes\r\n",
             cur_date,
@@ -552,6 +672,7 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
             (long long)range_start,
             (long long)(range_start + range_len - 1),
             (long long)file_size,
+            etag,
             mod_date);
     } else {
         she_buffer_append_printf(con->response_headers,
@@ -560,12 +681,14 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
             "Server: %s\r\n"
             "Content-Type: %s\r\n"
             "Content-Length: %lld\r\n"
+            "ETag: %s\r\n"
             "Last-Modified: %s\r\n"
             "Accept-Ranges: bytes\r\n",
             cur_date,
             srv->config.server_tag,
             mime,
             (long long)file_size,
+            etag,
             mod_date);
     }
 

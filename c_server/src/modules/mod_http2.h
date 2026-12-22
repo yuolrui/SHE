@@ -78,5 +78,6 @@ void she_http2_pack_frame_header(uint8_t out[9], uint32_t length, uint8_t type,
                                  uint8_t flags, uint32_t stream_id);
 int she_http2_huffman_decode(const uint8_t *src, size_t src_len,
                              char *dst, size_t dst_max, size_t *out_len);
+int she_http2_static_name_index(const char *name);
 
 #endif /* MOD_HTTP2_H */

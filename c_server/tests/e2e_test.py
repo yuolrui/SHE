@@ -154,6 +154,7 @@ def write_test_conf(tmp_dir: str, port: int, extra_lines: list[str], bind_ip: st
         "proxy.path",
         "proxy.backend",
         "proxy.pool-size",
+        "proxy.fail-cooldown",
         "fastcgi.enable",
         "fastcgi.path",
         "fastcgi.backend",
@@ -2254,6 +2255,182 @@ extendedKeyUsage = clientAuth
     print("  [PASS] OpenSSL X.509 CRL revocation & zero-downtime SIGHUP atomic TLS/CRL reload with rollback")
 
 
+def test_proxy_load_balancing_and_failover(tmp_dir: str) -> None:
+    def make_backend(label: str):
+        class LBHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, format: str, *args: object) -> None:
+                return
+            def do_GET(self) -> None:
+                body = f"backend={label}".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+        return http.server.ThreadingHTTPServer(("127.0.0.1", 0), LBHandler)
+
+    dead_port = pick_free_port()
+    up1 = make_backend("up1")
+    up2 = make_backend("up2")
+    p1 = up1.server_address[1]
+    p2 = up2.server_address[1]
+    t1 = threading.Thread(target=up1.serve_forever, daemon=True)
+    t2 = threading.Thread(target=up2.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+
+    http_port = pick_free_port()
+    conf = write_test_conf(
+        tmp_dir,
+        http_port,
+        [
+            "proxy.enable = 1",
+            'proxy.path = "/proxy"',
+            f'proxy.backend = "127.0.0.1:{dead_port}, 127.0.0.1:{p1}, 127.0.0.1:{p2}"',
+            "proxy.pool-size = 4",
+            "proxy.fail-cooldown = 5",
+        ],
+    )
+    proc = start_she(conf, http_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+
+    try:
+        hits: dict[str, int] = {}
+        for i in range(6):
+            code, hdrs, body = raw_http_request(
+                http_port,
+                f"GET /proxy/lb-{i} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+            )
+            assert_eq(code, 200, f"LB req {i} must succeed via failover/healthy pool")
+            be = hdrs.get("x-proxy-backend", "")
+            hits[be] = hits.get(be, 0) + 1
+            assert be in (f"127.0.0.1:{p1}", f"127.0.0.1:{p2}"), f"unexpected winning backend header: {be}"
+
+        assert hits.get(f"127.0.0.1:{p1}", 0) >= 2 and hits.get(f"127.0.0.1:{p2}", 0) >= 2, (
+            f"expected Round-Robin distribution across both healthy backends, got {hits}"
+        )
+
+        c_st, _, b_st = raw_http_request(
+            http_port,
+            f"GET /proxy-status?json=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_st, 200, "GET /proxy-status?json=1 returns 200")
+        j = json.loads(b_st.decode("utf-8"))
+        assert_eq(j.get("load_balancer"), "round-robin", "load_balancer reported as round-robin")
+        assert j.get("failovers_total", 0) >= 1, f"expected failovers_total >= 1, got {j}"
+        assert j.get("circuit_opens_total", 0) >= 1, f"expected circuit_opens_total >= 1, got {j}"
+        backends = j.get("backends", [])
+        assert_eq(len(backends), 3, f"expected 3 backends in telemetry, got {backends}")
+        assert_eq(backends[0]["healthy"], False, "dead backend circuit breaker should be open")
+        assert backends[0]["cooldown_remaining_sec"] >= 1, f"expected positive cooldown, got {backends[0]}"
+        assert_eq(backends[1]["healthy"], True, "up1 should remain healthy")
+        assert_eq(backends[2]["healthy"], True, "up2 should remain healthy")
+    finally:
+        stop_proc(proc)
+        up1.shutdown()
+        up1.server_close()
+        up2.shutdown()
+        up2.server_close()
+
+    print("  [PASS] Multi-backend Round-Robin load balancing, passive circuit breaker & GET failover")
+
+
+def test_etag_304_and_http2_caching(tmp_dir: str) -> None:
+    http_port = pick_free_port()
+    conf = write_test_conf(tmp_dir, http_port, ["http2.enable = 1", "deflate.enable = 1", "deflate.min-size = 64"])
+    proc = start_she(conf, http_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+
+    try:
+        # 1. Initial GET returns 200 with strong ETag & Last-Modified
+        c1, h1, b1 = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c1, 200, "GET /style.css returns 200")
+        etag = h1.get("etag", "")
+        last_mod = h1.get("last-modified", "")
+        assert etag.startswith('"') and etag.endswith('"'), f"expected quoted ETag, got {etag!r}"
+        assert last_mod, "expected Last-Modified header"
+        assert len(b1) > 0, "expected non-empty CSS body"
+
+        # 2. Exact If-None-Match -> 304 Not Modified with empty body
+        c_304, h_304, b_304 = raw_http_request(
+            http_port,
+            f"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_304, 304, "matching If-None-Match returns 304")
+        assert_eq(b_304, b"", "304 response must have empty body")
+        assert_eq(h_304.get("etag"), etag, "304 response preserves ETag")
+
+        # 3. Weak W/ prefix inside comma-separated list -> 304
+        c_w, _, b_w = raw_http_request(
+            http_port,
+            f'GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: "old-one", W/{etag}\r\nConnection: close\r\n\r\n'.encode("ascii"),
+        )
+        assert_eq(c_w, 304, "weak W/ ETag in list returns 304")
+        assert_eq(b_w, b"", "weak 304 response must have empty body")
+
+        # 4. Wildcard * -> 304
+        c_star, _, b_star = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_star, 304, "If-None-Match: * returns 304")
+        assert_eq(b_star, b"", "wildcard 304 response must have empty body")
+
+        # 5. Stale If-None-Match overrides matching If-Modified-Since (RFC 9110 §13.1.3) -> 200
+        c_ov, _, b_ov = raw_http_request(
+            http_port,
+            f'GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: "stale"\r\nIf-Modified-Since: {last_mod}\r\nConnection: close\r\n\r\n'.encode("ascii"),
+        )
+        assert_eq(c_ov, 200, "stale If-None-Match overrides If-Modified-Since and returns 200")
+        assert len(b_ov) == len(b1), "200 override returns full body"
+
+        # 6. If-Modified-Since alone -> 304
+        c_ims, _, b_ims = raw_http_request(
+            http_port,
+            f"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-Modified-Since: {last_mod}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_ims, 304, "matching If-Modified-Since returns 304")
+        assert_eq(b_ims, b"", "If-Modified-Since 304 response must have empty body")
+
+        # 7. Gzipped response includes same ETag
+        c_gz, h_gz, _ = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_gz, 200, "gzipped GET /style.css returns 200")
+        assert_eq(h_gz.get("etag"), etag, "gzipped response carries matching ETag")
+
+        # 8. HTTP/2 (h2c) conditional If-None-Match using HPACK static-table index 41 -> :status 304
+        with socket.create_connection(("127.0.0.1", http_port), timeout=5) as s_h2:
+            s_h2.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            s_h2.sendall(h2_pack_frame(0x04, 0x00, 0, b""))
+            seen_s = seen_a = False
+            while not (seen_s and seen_a):
+                ft, ff, sid, _ = h2_read_frame(s_h2)
+                if ft == 0x04 and sid == 0 and (ff & 0x01) == 0:
+                    seen_s = True
+                    s_h2.sendall(h2_pack_frame(0x04, 0x01, 0, b""))
+                elif ft == 0x04 and sid == 0 and (ff & 0x01) == 1:
+                    seen_a = True
+            hpack_req = bytearray(hpack_encode_get_headers("/style.css", f"127.0.0.1:{http_port}"))
+            # RFC 7541 literal without indexing, name index 41 (if-none-match): 0x0f, 41-15=26 (0x1a)
+            eb = etag.encode("ascii")
+            hpack_req.extend(bytes([0x0F, 0x1A, len(eb)]))
+            hpack_req.extend(eb)
+            s_h2.sendall(h2_pack_frame(0x01, 0x05, 1, bytes(hpack_req)))
+            st_h2, b_h2 = h2_collect_stream_response(s_h2, 1)
+            assert_eq(st_h2, "304", "HTTP/2 conditional GET with If-None-Match returns :status 304")
+            assert_eq(b_h2, b"", "HTTP/2 304 response sends zero body bytes")
+    finally:
+        stop_proc(proc)
+
+    print("  [PASS] RFC 9110 ETag / If-None-Match / If-Modified-Since -> 304 over HTTP/1.1, gzip & HTTP/2")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SHE E2E Security & Protocol Regression Suite")
     parser.add_argument("--studio-url", default="", help="Optional Studio Express URL (e.g. http://127.0.0.1:3000)")
@@ -2277,6 +2454,8 @@ def main() -> int:
         test_http2_upstream_proxy_and_fastcgi(tmp_dir)
         test_proxy_chunked_and_keepalive_pool(tmp_dir)
         test_openssl_crl_and_sighup_tls_reload(tmp_dir)
+        test_proxy_load_balancing_and_failover(tmp_dir)
+        test_etag_304_and_http2_caching(tmp_dir)
         if args.studio_url:
             test_studio_control_plane(args.studio_url.rstrip("/"))
 

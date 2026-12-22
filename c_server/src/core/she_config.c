@@ -102,6 +102,8 @@ int she_config_load_file(she_server_config_t *cfg, const char *filepath) {
             strncpy(cfg->proxy_backend, val, sizeof(cfg->proxy_backend) - 1);
         } else if (strcmp(key, "proxy.pool-size") == 0) {
             cfg->proxy_pool_size = atoi(val);
+        } else if (strcmp(key, "proxy.fail-cooldown") == 0) {
+            cfg->proxy_fail_cooldown_sec = atoi(val);
         } else if (strcmp(key, "ssl.enable") == 0) {
             cfg->ssl_enabled = atoi(val);
         } else if (strcmp(key, "ssl.tls-port") == 0) {

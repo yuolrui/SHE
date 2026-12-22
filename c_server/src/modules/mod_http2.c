@@ -791,13 +791,38 @@ static void hpack_encode_int(she_buffer_t *out, uint8_t prefix_mask, uint8_t pre
     she_buffer_append_char(out, (char)val);
 }
 
+int she_http2_static_name_index(const char *name) {
+    if (!name || name[0] == '\0') return 0;
+    if (strcasecmp(name, "accept-ranges") == 0) return 18;
+    if (strcasecmp(name, "cache-control") == 0) return 24;
+    if (strcasecmp(name, "content-encoding") == 0) return 26;
+    if (strcasecmp(name, "content-length") == 0) return 28;
+    if (strcasecmp(name, "content-range") == 0) return 30;
+    if (strcasecmp(name, "content-type") == 0) return 31;
+    if (strcasecmp(name, "date") == 0) return 33;
+    if (strcasecmp(name, "etag") == 0) return 34;
+    if (strcasecmp(name, "last-modified") == 0) return 44;
+    if (strcasecmp(name, "location") == 0) return 46;
+    if (strcasecmp(name, "server") == 0) return 54;
+    if (strcasecmp(name, "strict-transport-security") == 0) return 56;
+    if (strcasecmp(name, "vary") == 0) return 59;
+    if (strcasecmp(name, "www-authenticate") == 0) return 61;
+    return 0;
+}
+
 static void hpack_encode_literal_header(she_buffer_t *out, const char *name, const char *value) {
     size_t nlen = strlen(name);
     size_t vlen = strlen(value);
-    she_buffer_append_char(out, 0x00); /* Literal without indexing, new name */
-    hpack_encode_int(out, 0x00, 7, nlen);
-    for (size_t i = 0; i < nlen; i++) {
-        she_buffer_append_char(out, (char)tolower((unsigned char)name[i]));
+    int static_idx = she_http2_static_name_index(name);
+    if (static_idx > 0) {
+        /* RFC 7541 §6.2.2: Literal without indexing, indexed name (4-bit prefix) */
+        hpack_encode_int(out, 0x00, 4, (uint64_t)static_idx);
+    } else {
+        she_buffer_append_char(out, 0x00); /* Literal without indexing, new name */
+        hpack_encode_int(out, 0x00, 7, nlen);
+        for (size_t i = 0; i < nlen; i++) {
+            she_buffer_append_char(out, (char)tolower((unsigned char)name[i]));
+        }
     }
     hpack_encode_int(out, 0x00, 7, vlen);
     if (vlen > 0) {

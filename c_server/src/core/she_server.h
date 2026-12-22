@@ -48,8 +48,9 @@ typedef struct {
     /* Phase 4: Reverse Proxy settings */
     int proxy_enabled;
     char proxy_path[128];       /* e.g. "/proxy" or "/upstream" */
-    char proxy_backend[128];    /* e.g. "127.0.0.1:3000" */
+    char proxy_backend[512];    /* e.g. "127.0.0.1:3000" or "127.0.0.1:9001,127.0.0.1:9002" */
     int proxy_pool_size;        /* 0 = disabled, default 16 idle upstream connections */
+    int proxy_fail_cooldown_sec;/* Passive circuit-breaker cooldown (default 10s) */
     
     /* Phase 4: Multi-Worker Process Model */
     int workers;                /* default: 1 */

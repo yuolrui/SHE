@@ -157,6 +157,8 @@ int main(int argc, char *argv[]) {
     config.proxy_enabled = 1;
     strcpy(config.proxy_path, "/proxy");
     strcpy(config.proxy_backend, "127.0.0.1:3000");
+    config.proxy_pool_size = 16;
+    config.proxy_fail_cooldown_sec = 10;
     config.fastcgi_enabled = 1;
     strcpy(config.fastcgi_path, "/fastcgi");
     config.fastcgi_backend[0] = '\0';

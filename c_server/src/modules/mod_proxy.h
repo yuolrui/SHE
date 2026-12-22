@@ -20,6 +20,20 @@ she_plugin_t *mod_proxy_plugin_init(void);
 void she_proxy_cleanup_connection(she_server_t *srv, she_connection_t *con);
 int she_proxy_check_timeout(she_server_t *srv, she_connection_t *con, time_t now, int timeout_sec);
 
+#define SHE_PROXY_MAX_BACKENDS 16
+
+typedef struct {
+    char host[128];
+    char port[16];
+    char addr[152];
+} she_proxy_backend_spec_t;
+
+/* Parses a comma-separated list of upstream endpoints into out[0..max_out-1].
+ * Supports IPv4:port, hostname:port, [IPv6]:port, and optional http:// prefix.
+ * Returns the number of valid backends parsed (0 on empty/invalid input). */
+int she_proxy_parse_backend_list(const char *raw_list,
+                                 she_proxy_backend_spec_t *out, int max_out);
+
 /* RFC 9112 §7.1 chunked body decoder.
  * Returns 1 when complete (writing decoded payload to out_body if non-NULL),
  * 0 when incomplete (more bytes needed), or -1 on malformed/oversized input. */

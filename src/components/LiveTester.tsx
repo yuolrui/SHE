@@ -93,7 +93,7 @@ const PRESETS = [
     method: 'GET',
     path: '/index.html',
     headers: { 'If-Modified-Since': new Date().toUTCString() },
-    desc: 'Tests client cache validation without retransmitting unchanged body.',
+    desc: 'Tests RFC 9110 conditional caching (ETag / If-None-Match / If-Modified-Since) returning 304 with zero body.',
   },
   {
     name: 'Directory Listing (/docs/)',
@@ -157,7 +157,7 @@ const PRESETS = [
     method: 'GET',
     path: '/proxy-status?json=1',
     headers: {},
-    desc: 'mod_proxy non-blocking epoll gateway diagnostics, Keep-Alive upstream pool hits/idle sockets, RFC 9112 chunked decoder count, and errors.',
+    desc: 'mod_proxy Round-Robin multi-backend health/circuit-breaker telemetry, failover count, Keep-Alive pool hits, and RFC 9112 chunked decoder stats.',
   },
   {
     name: 'WebSocket 101 Upgrade (mod_websocket)',

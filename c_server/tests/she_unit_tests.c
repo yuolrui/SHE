@@ -804,6 +804,57 @@ static void test_proxy_chunked_decoder(void) {
     she_buffer_free(out);
 }
 
+static void test_proxy_backend_list_parser(void) {
+    she_proxy_backend_spec_t specs[4];
+    int n = she_proxy_parse_backend_list(
+        " 127.0.0.1:9001 , , http://localhost:9002/api , [::1]:9003 , bad_port:99999 ",
+        specs, 4);
+    SHE_TEST_ASSERT(n == 3, "backend list parser skips empty/invalid entries and parses 3 valid targets");
+    SHE_TEST_ASSERT(strcmp(specs[0].host, "127.0.0.1") == 0 && strcmp(specs[0].port, "9001") == 0 &&
+                    strcmp(specs[0].addr, "127.0.0.1:9001") == 0,
+                    "parses IPv4:port backend cleanly");
+    SHE_TEST_ASSERT(strcmp(specs[1].host, "localhost") == 0 && strcmp(specs[1].port, "9002") == 0 &&
+                    strcmp(specs[1].addr, "localhost:9002") == 0,
+                    "strips http:// prefix and path from backend spec");
+    SHE_TEST_ASSERT(strcmp(specs[2].host, "::1") == 0 && strcmp(specs[2].port, "9003") == 0 &&
+                    strcmp(specs[2].addr, "[::1]:9003") == 0,
+                    "preserves bracketed IPv6 formatting in addr");
+    SHE_TEST_ASSERT(she_proxy_parse_backend_list("", specs, 4) == 0,
+                    "empty backend list returns 0 entries");
+    SHE_TEST_ASSERT(she_proxy_parse_backend_list("127.0.0.1:1,127.0.0.1:2", specs, 1) == 1,
+                    "backend list parser respects max_out bound");
+}
+
+static void test_etag_and_conditional_caching(void) {
+    char etag[96] = {0};
+    she_format_etag(0x1234ULL, 512ULL, (time_t)1700000000, etag, sizeof(etag));
+    SHE_TEST_ASSERT(strcmp(etag, "\"1234-200-6553f100\"") == 0,
+                    "she_format_etag formats quoted hex inode-size-mtime validator");
+
+    SHE_TEST_ASSERT(she_etag_matches(etag, etag) == 1, "exact ETag matches");
+    SHE_TEST_ASSERT(she_etag_matches("*", etag) == 1, "wildcard * matches any ETag");
+    SHE_TEST_ASSERT(she_etag_matches("W/\"1234-200-6553f100\"", etag) == 1,
+                    "weak W/ ETag matches per RFC 9110 weak comparison");
+    SHE_TEST_ASSERT(she_etag_matches("\"other\", \"a,b\", W/\"1234-200-6553f100\"", etag) == 1,
+                    "comma-separated list with quoted comma matches target ETag");
+    SHE_TEST_ASSERT(she_etag_matches("\"different-etag\"", etag) == 0,
+                    "mismatched ETag does not match");
+
+    char http_date[64] = {0};
+    time_t t_base = (time_t)1700000000;
+    struct tm tm;
+    gmtime_r(&t_base, &tm);
+    strftime(http_date, sizeof(http_date), "%a, %d %b %Y %H:%M:%S GMT", &tm);
+    SHE_TEST_ASSERT(she_ims_not_modified(http_date, t_base) == 1,
+                    "If-Modified-Since equal to file mtime returns not modified (1)");
+    SHE_TEST_ASSERT(she_ims_not_modified(http_date, t_base - 10) == 1,
+                    "If-Modified-Since newer than file mtime returns not modified (1)");
+    SHE_TEST_ASSERT(she_ims_not_modified(http_date, t_base + 1) == 0,
+                    "If-Modified-Since older than file mtime returns modified (0)");
+    SHE_TEST_ASSERT(she_ims_not_modified("not-a-valid-date", t_base) == 0,
+                    "malformed If-Modified-Since safely returns 0");
+}
+
 static void test_ipv6_addressing_and_host_validation(void) {
     she_security_t *sec = she_security_init(NULL);
     SHE_TEST_ASSERT(sec != NULL, "init security context for IPv6 host check");
@@ -1203,6 +1254,18 @@ static void test_http2_hpack_huffman_and_framing(void) {
     SHE_TEST_ASSERT(she_http2_process_buffer(srv, con) == -1 && con->keep_alive == 0,
                     "WINDOW_UPDATE overflow > 2^31-1 rejected with FLOW_CONTROL_ERROR GOAWAY");
 
+    /* HTTP/2 RFC 7541 static-table name-index optimization check */
+    SHE_TEST_ASSERT(she_http2_static_name_index("etag") == 34 &&
+                    she_http2_static_name_index("content-type") == 31 &&
+                    she_http2_static_name_index("content-length") == 28 &&
+                    she_http2_static_name_index("date") == 33 &&
+                    she_http2_static_name_index("last-modified") == 44 &&
+                    she_http2_static_name_index("server") == 54 &&
+                    she_http2_static_name_index("vary") == 59 &&
+                    she_http2_static_name_index("accept-ranges") == 18 &&
+                    she_http2_static_name_index("x-custom-unindexed") == 0,
+                    "HTTP/2 static-table name indices match RFC 7541 Appendix A");
+
     she_http2_cleanup_connection(srv, con);
     g_she_shared_stats = NULL;
     she_connection_free(con);
@@ -1224,6 +1287,8 @@ int main(void) {
     test_fastcgi_protocol_and_cgi_parser();
     test_http2_hpack_huffman_and_framing();
     test_proxy_chunked_decoder();
+    test_proxy_backend_list_parser();
+    test_etag_and_conditional_caching();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }

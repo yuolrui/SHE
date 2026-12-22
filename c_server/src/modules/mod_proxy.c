@@ -16,10 +16,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SHE_PROXY_MAX_RESP_BYTES   (4 * 1024 * 1024)
-#define SHE_PROXY_READ_BUF_SIZE    8192
-#define SHE_PROXY_POOL_MAX_IDLE    16
-#define SHE_PROXY_POOL_TTL_SEC     15
+#define SHE_PROXY_MAX_RESP_BYTES     (4 * 1024 * 1024)
+#define SHE_PROXY_READ_BUF_SIZE      8192
+#define SHE_PROXY_POOL_MAX_IDLE      16
+#define SHE_PROXY_POOL_TTL_SEC       15
+#define SHE_PROXY_DEFAULT_COOLDOWN_S 10
 
 typedef enum {
     SHE_PROXY_STATE_CONNECTING = 0,
@@ -35,14 +36,26 @@ typedef struct {
 } she_proxy_pool_slot_t;
 
 typedef struct {
+    char host[128];
+    char port[16];
+    char addr[152];
+    uint64_t requests;
+    uint64_t errors;
+    time_t unhealthy_until;
+} she_proxy_backend_t;
+
+typedef struct {
     int upstream_fd;
     int reused_from_pool;
     int retried_stale;
+    int backend_idx;
+    uint32_t tried_mask;
     she_proxy_state_t state;
     she_server_t *srv;
     she_connection_t *con;
     char target_host[128];
     char target_port[16];
+    char target_addr[152];
     she_buffer_t *send_buf;
     size_t send_offset;
     she_buffer_t *recv_buf;
@@ -57,10 +70,16 @@ typedef struct {
 
 static she_proxy_pool_slot_t g_proxy_pool[SHE_PROXY_POOL_MAX_IDLE];
 static int g_proxy_pool_inited = 0;
+static she_proxy_backend_t g_proxy_backends[SHE_PROXY_MAX_BACKENDS];
+static int g_proxy_backend_count = 0;
+static char g_proxy_backends_raw[512];
+static uint32_t g_proxy_rr_idx = 0;
 static uint64_t g_proxy_upstream_errors = 0;
 static uint64_t g_proxy_pool_hits = 0;
 static uint64_t g_proxy_pool_misses = 0;
 static uint64_t g_proxy_chunked_decoded = 0;
+static uint64_t g_proxy_failovers = 0;
+static uint64_t g_proxy_circuit_opens = 0;
 static uint32_t g_proxy_active_sessions = 0;
 
 static void proxy_pool_init_if_needed(void) {
@@ -234,11 +253,37 @@ static int proxy_dial_backend(she_server_t *srv, const char *host, const char *p
     return ufd;
 }
 
+static int proxy_fail_cooldown(const she_server_t *srv) {
+    if (srv && srv->config.proxy_fail_cooldown_sec > 0) {
+        return srv->config.proxy_fail_cooldown_sec;
+    }
+    return SHE_PROXY_DEFAULT_COOLDOWN_S;
+}
+
+static void proxy_mark_backend_failed(const she_server_t *srv, int idx) {
+    if (idx < 0 || idx >= g_proxy_backend_count) return;
+    time_t now = time(NULL);
+    int cooldown = proxy_fail_cooldown(srv);
+    if (g_proxy_backends[idx].unhealthy_until <= now) {
+        g_proxy_circuit_opens++;
+    }
+    g_proxy_backends[idx].errors++;
+    g_proxy_backends[idx].unhealthy_until = now + cooldown;
+}
+
+static void proxy_mark_backend_healthy(int idx) {
+    if (idx < 0 || idx >= g_proxy_backend_count) return;
+    g_proxy_backends[idx].unhealthy_until = 0;
+}
+
 static void proxy_finish_with_error(she_proxy_ctx_t *ctx, int status) {
     if (!ctx || !ctx->srv || !ctx->con) return;
     she_server_t *srv = ctx->srv;
     she_connection_t *con = ctx->con;
 
+    if (status == 502 || status == 504) {
+        proxy_mark_backend_failed(srv, ctx->backend_idx);
+    }
     g_proxy_upstream_errors++;
     con->proxy_ctx = NULL;
     proxy_free_ctx(ctx);
@@ -297,7 +342,9 @@ static int parse_backend_host_port(const char *backend, char *host_out, size_t h
             host_out[hlen] = '\0';
             snprintf(port_out, port_sz, "%s", colon + 1);
         } else {
-            snprintf(host_out, host_sz, "%s", p);
+            size_t plen = strlen(p);
+            if (plen == 0 || plen >= host_sz) return -1;
+            memcpy(host_out, p, plen + 1);
             snprintf(port_out, port_sz, "80");
         }
     }
@@ -311,6 +358,137 @@ static int parse_backend_host_port(const char *backend, char *host_out, size_t h
         return -1;
     }
     return 0;
+}
+
+static void proxy_format_addr(const char *host, const char *port, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    if (strchr(host, ':') != NULL) {
+        snprintf(out, out_sz, "[%s]:%s", host, port);
+    } else {
+        snprintf(out, out_sz, "%s:%s", host, port);
+    }
+}
+
+int she_proxy_parse_backend_list(const char *raw_list,
+                                 she_proxy_backend_spec_t *out, int max_out) {
+    if (!raw_list || !out || max_out <= 0) return 0;
+    int count = 0;
+    const char *p = raw_list;
+    while (*p != '\0' && count < max_out) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t len = (size_t)(end - start);
+        if (len == 0 || len >= 256) continue;
+        char token[256];
+        memcpy(token, start, len);
+        token[len] = '\0';
+
+        char host[128] = {0};
+        char port[16] = {0};
+        if (parse_backend_host_port(token, host, sizeof(host), port, sizeof(port)) == 0) {
+            snprintf(out[count].host, sizeof(out[count].host), "%s", host);
+            snprintf(out[count].port, sizeof(out[count].port), "%s", port);
+            proxy_format_addr(host, port, out[count].addr, sizeof(out[count].addr));
+            count++;
+        }
+    }
+    return count;
+}
+
+static void proxy_sync_backends(const char *raw_list) {
+    const char *src = (raw_list && raw_list[0]) ? raw_list : "127.0.0.1:3000";
+    if (g_proxy_backend_count > 0 && strcmp(g_proxy_backends_raw, src) == 0) {
+        return;
+    }
+    snprintf(g_proxy_backends_raw, sizeof(g_proxy_backends_raw), "%s", src);
+    she_proxy_backend_spec_t specs[SHE_PROXY_MAX_BACKENDS];
+    int n = she_proxy_parse_backend_list(src, specs, SHE_PROXY_MAX_BACKENDS);
+    memset(g_proxy_backends, 0, sizeof(g_proxy_backends));
+    for (int i = 0; i < n; i++) {
+        snprintf(g_proxy_backends[i].host, sizeof(g_proxy_backends[i].host), "%s", specs[i].host);
+        snprintf(g_proxy_backends[i].port, sizeof(g_proxy_backends[i].port), "%s", specs[i].port);
+        snprintf(g_proxy_backends[i].addr, sizeof(g_proxy_backends[i].addr), "%s", specs[i].addr);
+    }
+    g_proxy_backend_count = n;
+    g_proxy_rr_idx = 0;
+}
+
+static int proxy_pick_next_backend(uint32_t tried_mask) {
+    if (g_proxy_backend_count <= 0) return -1;
+    time_t now = time(NULL);
+
+    /* First pass: healthy untried backend in Round-Robin order */
+    uint32_t start = g_proxy_rr_idx % (uint32_t)g_proxy_backend_count;
+    for (int off = 0; off < g_proxy_backend_count; off++) {
+        int idx = (int)((start + (uint32_t)off) % (uint32_t)g_proxy_backend_count);
+        if (tried_mask & (1U << (unsigned)idx)) continue;
+        if (g_proxy_backends[idx].unhealthy_until <= now) {
+            g_proxy_rr_idx = (uint32_t)((idx + 1) % g_proxy_backend_count);
+            return idx;
+        }
+    }
+
+    /* Second pass (half-open recovery): pick untried backend with earliest cooldown expiry */
+    int best = -1;
+    time_t best_until = 0;
+    for (int i = 0; i < g_proxy_backend_count; i++) {
+        if (tried_mask & (1U << (unsigned)i)) continue;
+        if (best < 0 || g_proxy_backends[i].unhealthy_until < best_until) {
+            best = i;
+            best_until = g_proxy_backends[i].unhealthy_until;
+        }
+    }
+    if (best >= 0) {
+        g_proxy_rr_idx = (uint32_t)((best + 1) % g_proxy_backend_count);
+    }
+    return best;
+}
+
+static int proxy_select_and_dial(she_server_t *srv, uint32_t *tried_mask_io, int use_pool,
+                                 int count_failover_on_retry, int *idx_out, int *fd_out,
+                                 int *connected_imm_out, int *reused_out) {
+    int attempts = 0;
+    uint32_t mask = tried_mask_io ? *tried_mask_io : 0;
+    while (1) {
+        int idx = proxy_pick_next_backend(mask);
+        if (idx < 0) break;
+        mask |= (1U << (unsigned)idx);
+
+        int conn_imm = 0;
+        int reused = 0;
+        int ufd = -1;
+        if (use_pool) {
+            ufd = proxy_pool_checkout(g_proxy_backends[idx].host, g_proxy_backends[idx].port);
+            if (ufd >= 0) {
+                conn_imm = 1;
+                reused = 1;
+            }
+        }
+        if (ufd < 0) {
+            ufd = proxy_dial_backend(srv, g_proxy_backends[idx].host,
+                                     g_proxy_backends[idx].port, &conn_imm);
+        }
+        if (ufd >= 0) {
+            if (attempts > 0 || count_failover_on_retry) {
+                g_proxy_failovers++;
+            }
+            g_proxy_backends[idx].requests++;
+            if (tried_mask_io) *tried_mask_io = mask;
+            if (idx_out) *idx_out = idx;
+            if (fd_out) *fd_out = ufd;
+            if (connected_imm_out) *connected_imm_out = conn_imm;
+            if (reused_out) *reused_out = reused;
+            return 0;
+        }
+        proxy_mark_backend_failed(srv, idx);
+        attempts++;
+    }
+    if (tried_mask_io) *tried_mask_io = mask;
+    return -1;
 }
 
 static const char *find_header_block_end(const char *data, size_t len, size_t *hdr_len_out) {
@@ -634,7 +812,10 @@ static void proxy_finish_with_response(she_proxy_ctx_t *ctx) {
         she_buffer_append_printf(con->response_headers, "Content-Length: %zu\r\n", out_body_len);
     }
 
-    const char *backend = srv->config.proxy_backend[0] ? srv->config.proxy_backend : "127.0.0.1:3000";
+    proxy_mark_backend_healthy(ctx->backend_idx);
+
+    const char *backend = ctx->target_addr[0] ? ctx->target_addr
+                        : (srv->config.proxy_backend[0] ? srv->config.proxy_backend : "127.0.0.1:3000");
     she_buffer_append_printf(con->response_headers,
         "X-Proxy-Engine: %s\r\n"
         "X-Proxy-Backend: %s\r\n",
@@ -711,6 +892,55 @@ static int proxy_retry_stale_pooled(she_proxy_ctx_t *ctx) {
     return 1;
 }
 
+static int proxy_try_failover(she_proxy_ctx_t *ctx) {
+    if (!ctx || !ctx->srv || !ctx->con) return 0;
+    proxy_mark_backend_failed(ctx->srv, ctx->backend_idx);
+
+    /* Only auto-failover idempotent requests before any response bytes are committed */
+    if (ctx->con->request.method != SHE_HTTP_METHOD_GET &&
+        ctx->con->request.method != SHE_HTTP_METHOD_HEAD) {
+        return 0;
+    }
+
+    int use_pool = (ctx->srv->config.proxy_pool_size != 0);
+    int new_idx = -1;
+    int new_fd = -1;
+    int connected_immediately = 0;
+    int reused = 0;
+    if (proxy_select_and_dial(ctx->srv, &ctx->tried_mask, use_pool, 1,
+                              &new_idx, &new_fd, &connected_immediately, &reused) != 0) {
+        return 0;
+    }
+
+    if (ctx->upstream_fd >= 0) {
+        she_fdevent_unregister(ctx->srv->ev, ctx->upstream_fd);
+        close(ctx->upstream_fd);
+    }
+    ctx->upstream_fd = new_fd;
+    ctx->backend_idx = new_idx;
+    ctx->reused_from_pool = reused;
+    ctx->retried_stale = 0;
+    snprintf(ctx->target_host, sizeof(ctx->target_host), "%s", g_proxy_backends[new_idx].host);
+    snprintf(ctx->target_port, sizeof(ctx->target_port), "%s", g_proxy_backends[new_idx].port);
+    snprintf(ctx->target_addr, sizeof(ctx->target_addr), "%s", g_proxy_backends[new_idx].addr);
+    ctx->send_offset = 0;
+    ctx->hdr_len = 0;
+    ctx->upstream_headers_parsed = 0;
+    ctx->upstream_chunked = 0;
+    ctx->upstream_content_length = -1;
+    she_buffer_reset(ctx->recv_buf);
+    ctx->state = connected_immediately ? SHE_PROXY_STATE_SENDING_REQ : SHE_PROXY_STATE_CONNECTING;
+    ctx->last_activity = time(NULL);
+
+    if (she_fdevent_register(ctx->srv->ev, new_fd, proxy_fdevent_handler, ctx) != 0) {
+        close(new_fd);
+        ctx->upstream_fd = -1;
+        return 0;
+    }
+    she_fdevent_event_set(ctx->srv->ev, new_fd, SHE_FDEVENT_OUT);
+    return 1;
+}
+
 static void proxy_fdevent_handler(void *context, int revents) {
     she_proxy_ctx_t *ctx = (she_proxy_ctx_t *)context;
     if (!ctx || !ctx->srv || !ctx->con) return;
@@ -720,6 +950,7 @@ static void proxy_fdevent_handler(void *context, int revents) {
             int so_err = 0;
             socklen_t len = sizeof(so_err);
             if (getsockopt(ctx->upstream_fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0 || so_err != 0) {
+                if (proxy_try_failover(ctx)) return;
                 proxy_finish_with_error(ctx, 502);
                 return;
             }
@@ -744,6 +975,7 @@ static void proxy_fdevent_handler(void *context, int revents) {
                 return;
             } else {
                 if (proxy_retry_stale_pooled(ctx)) return;
+                if (proxy_try_failover(ctx)) return;
                 proxy_finish_with_error(ctx, 502);
                 return;
             }
@@ -785,7 +1017,10 @@ static void proxy_fdevent_handler(void *context, int revents) {
                 if (!ctx->upstream_headers_parsed) {
                     int parsed = parse_upstream_response_headers(ctx);
                     if (parsed <= 0) {
-                        if (she_buffer_len(ctx->recv_buf) == 0 && proxy_retry_stale_pooled(ctx)) return;
+                        if (she_buffer_len(ctx->recv_buf) == 0) {
+                            if (proxy_retry_stale_pooled(ctx)) return;
+                            if (proxy_try_failover(ctx)) return;
+                        }
                         proxy_finish_with_error(ctx, 502);
                         return;
                     }
@@ -797,7 +1032,10 @@ static void proxy_fdevent_handler(void *context, int revents) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     break;
                 }
-                if (she_buffer_len(ctx->recv_buf) == 0 && proxy_retry_stale_pooled(ctx)) return;
+                if (she_buffer_len(ctx->recv_buf) == 0) {
+                    if (proxy_retry_stale_pooled(ctx)) return;
+                    if (proxy_try_failover(ctx)) return;
+                }
                 proxy_finish_with_error(ctx, 502);
                 return;
             }
@@ -823,14 +1061,17 @@ static she_handler_t mod_proxy_serve_status(she_server_t *srv, she_connection_t 
     const char *backend = srv->config.proxy_backend[0] ? srv->config.proxy_backend : "127.0.0.1:3000";
     const char *prefix = srv->config.proxy_path[0] ? srv->config.proxy_path : "/proxy";
     int is_json = (con->request.uri_query && strstr(she_buffer_cstr(con->request.uri_query), "json"));
+    proxy_sync_backends(backend);
+    int cooldown = proxy_fail_cooldown(srv);
 
-    char body[2048];
-    int body_len;
+    char body[4096];
+    int body_len = 0;
     if (is_json) {
-        body_len = snprintf(body, sizeof(body),
+        int off = snprintf(body, sizeof(body),
             "{\n"
             "  \"module\": \"mod_proxy\",\n"
             "  \"mode\": \"nonblocking-epoll-reverse-proxy\",\n"
+            "  \"load_balancer\": \"round-robin\",\n"
             "  \"status\": \"%s\",\n"
             "  \"proxy_path\": \"%s\",\n"
             "  \"upstream_backend\": \"%s\",\n"
@@ -839,9 +1080,12 @@ static she_handler_t mod_proxy_serve_status(she_server_t *srv, she_connection_t 
             "  \"pool_hits\": %llu,\n"
             "  \"pool_misses\": %llu,\n"
             "  \"chunked_decoded\": %llu,\n"
+            "  \"fail_cooldown_sec\": %d,\n"
+            "  \"failovers_total\": %llu,\n"
+            "  \"circuit_opens_total\": %llu,\n"
             "  \"total_proxied_requests\": %llu,\n"
-            "  \"upstream_errors\": %llu\n"
-            "}\n",
+            "  \"upstream_errors\": %llu,\n"
+            "  \"backends\": [",
             srv->config.proxy_enabled ? "online" : "disabled",
             prefix,
             backend,
@@ -850,8 +1094,26 @@ static she_handler_t mod_proxy_serve_status(she_server_t *srv, she_connection_t 
             (unsigned long long)g_proxy_pool_hits,
             (unsigned long long)g_proxy_pool_misses,
             (unsigned long long)g_proxy_chunked_decoded,
+            cooldown,
+            (unsigned long long)g_proxy_failovers,
+            (unsigned long long)g_proxy_circuit_opens,
             (unsigned long long)snap.requests_proxied,
             (unsigned long long)g_proxy_upstream_errors);
+        for (int i = 0; i < g_proxy_backend_count && off < (int)sizeof(body) - 160; i++) {
+            time_t rem = (g_proxy_backends[i].unhealthy_until > now)
+                         ? (g_proxy_backends[i].unhealthy_until - now) : 0;
+            int healthy = (rem == 0);
+            off += snprintf(body + off, sizeof(body) - (size_t)off,
+                "%s\n    {\"address\": \"%s\", \"healthy\": %s, \"requests\": %llu, \"errors\": %llu, \"cooldown_remaining_sec\": %lld}",
+                (i == 0) ? "" : ",",
+                g_proxy_backends[i].addr,
+                healthy ? "true" : "false",
+                (unsigned long long)g_proxy_backends[i].requests,
+                (unsigned long long)g_proxy_backends[i].errors,
+                (long long)rem);
+        }
+        off += snprintf(body + off, sizeof(body) - (size_t)off, "\n  ]\n}\n");
+        body_len = (off > 0 && off < (int)sizeof(body)) ? off : (int)strlen(body);
     } else {
         body_len = snprintf(body, sizeof(body),
             "<!DOCTYPE html><html><head><title>SHE Reverse Proxy Diagnostics</title>\n"
@@ -860,14 +1122,17 @@ static she_handler_t mod_proxy_serve_status(she_server_t *srv, she_connection_t 
             "pre{background:#030712;padding:14px;border-radius:8px;border:1px solid #1e3a8a;color:#93c5fd;font-family:monospace;}</style>"
             "</head><body><div class=\"card\">\n"
             "<h2 style=\"color:#60a5fa;margin-top:0;\">SHE Non-Blocking Reverse Proxy (mod_proxy)</h2>\n"
-            "<pre>Proxy Prefix:     %s\nUpstream Target:  %s\nActive Sessions:  %u\nPool Idle/Hits:   %d / %llu (misses: %llu)\nChunked Decoded:  %llu\nProxied Requests: %llu\nUpstream Errors:  %llu</pre>\n"
+            "<pre>Proxy Prefix:     %s\nUpstream Targets: %s (%d backend(s), round-robin)\nActive Sessions:  %u\nPool Idle/Hits:   %d / %llu (misses: %llu)\nChunked Decoded:  %llu\nFailovers/Opens:  %llu / %llu (cooldown: %ds)\nProxied Requests: %llu\nUpstream Errors:  %llu</pre>\n"
             "<p><a href=\"/proxy-status?json=1\" style=\"color:#60a5fa;\">View JSON Telemetry</a></p>\n"
             "</div></body></html>\n",
-            prefix, backend, g_proxy_active_sessions,
+            prefix, backend, g_proxy_backend_count, g_proxy_active_sessions,
             proxy_pool_count_idle(),
             (unsigned long long)g_proxy_pool_hits,
             (unsigned long long)g_proxy_pool_misses,
             (unsigned long long)g_proxy_chunked_decoded,
+            (unsigned long long)g_proxy_failovers,
+            (unsigned long long)g_proxy_circuit_opens,
+            cooldown,
             (unsigned long long)snap.requests_proxied,
             (unsigned long long)g_proxy_upstream_errors);
     }
@@ -924,9 +1189,8 @@ static she_handler_t mod_proxy_subrequest_start(she_server_t *srv, she_connectio
     }
 
     const char *backend = srv->config.proxy_backend[0] ? srv->config.proxy_backend : "127.0.0.1:3000";
-    char target_host[128] = {0};
-    char target_port[16] = {0};
-    if (parse_backend_host_port(backend, target_host, sizeof(target_host), target_port, sizeof(target_port)) != 0) {
+    proxy_sync_backends(backend);
+    if (g_proxy_backend_count <= 0) {
         g_proxy_upstream_errors++;
         if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
@@ -935,23 +1199,15 @@ static she_handler_t mod_proxy_subrequest_start(she_server_t *srv, she_connectio
         return SHE_HANDLER_FINISHED;
     }
 
+    int use_pool = (srv->config.proxy_pool_size != 0);
+    uint32_t tried_mask = 0;
+    int backend_idx = -1;
     int ufd = -1;
     int connected_immediately = 0;
     int reused_from_pool = 0;
-    int use_pool = (srv->config.proxy_pool_size != 0);
 
-    if (use_pool) {
-        ufd = proxy_pool_checkout(target_host, target_port);
-        if (ufd >= 0) {
-            connected_immediately = 1;
-            reused_from_pool = 1;
-        }
-    }
-    if (ufd < 0) {
-        ufd = proxy_dial_backend(srv, target_host, target_port, &connected_immediately);
-    }
-
-    if (ufd < 0) {
+    if (proxy_select_and_dial(srv, &tried_mask, use_pool, 0,
+                              &backend_idx, &ufd, &connected_immediately, &reused_from_pool) != 0) {
         g_proxy_upstream_errors++;
         if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
@@ -967,11 +1223,14 @@ static she_handler_t mod_proxy_subrequest_start(she_server_t *srv, she_connectio
     }
     ctx->upstream_fd = ufd;
     ctx->reused_from_pool = reused_from_pool;
+    ctx->backend_idx = backend_idx;
+    ctx->tried_mask = tried_mask;
     ctx->state = connected_immediately ? SHE_PROXY_STATE_SENDING_REQ : SHE_PROXY_STATE_CONNECTING;
     ctx->srv = srv;
     ctx->con = con;
-    snprintf(ctx->target_host, sizeof(ctx->target_host), "%s", target_host);
-    snprintf(ctx->target_port, sizeof(ctx->target_port), "%s", target_port);
+    snprintf(ctx->target_host, sizeof(ctx->target_host), "%s", g_proxy_backends[backend_idx].host);
+    snprintf(ctx->target_port, sizeof(ctx->target_port), "%s", g_proxy_backends[backend_idx].port);
+    snprintf(ctx->target_addr, sizeof(ctx->target_addr), "%s", g_proxy_backends[backend_idx].addr);
     ctx->send_buf = she_buffer_init_size(2048);
     ctx->recv_buf = she_buffer_init_size(4096);
     ctx->upstream_content_length = -1;
