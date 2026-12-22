@@ -8,6 +8,7 @@
 #include "modules/mod_fastcgi.h"
 #include "modules/mod_websocket.h"
 #include "modules/mod_http2.h"
+#include "modules/mod_ssl.h"
 #include "security/she_security.h"
 #include <stdlib.h>
 #include <unistd.h>
@@ -70,6 +71,10 @@ she_connection_t *she_connection_init(int client_fd, const struct sockaddr_stora
     con->ssl = NULL;
     con->is_tls = 0;
     con->tls_handshake_done = 0;
+    con->mtls_verified = 0;
+    con->mtls_subject[0] = '\0';
+    con->mtls_spiffe_id[0] = '\0';
+    con->mtls_fingerprint[0] = '\0';
     con->proxy_ctx = NULL;
     con->fcgi_ctx = NULL;
     con->is_websocket = 0;
@@ -92,6 +97,10 @@ void she_connection_reset(she_connection_t *con) {
     if (con->request_body) she_buffer_reset(con->request_body);
     con->headers_parsed = 0;
     con->body_bytes_remaining = 0;
+    con->mtls_verified = 0;
+    con->mtls_subject[0] = '\0';
+    con->mtls_spiffe_id[0] = '\0';
+    con->mtls_fingerprint[0] = '\0';
     con->is_websocket = 0;
     con->ws_handshake_logged = 0;
     con->is_http2 = 0;
@@ -592,6 +601,10 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
                     int rc = SSL_accept(con->ssl);
                     if (rc == 1) {
                         con->tls_handshake_done = 1;
+                        if (she_ssl_inspect_peer_certificate(srv, con) != 0) {
+                            con->state = SHE_CON_STATE_ERROR;
+                            break;
+                        }
                         const unsigned char *alpn = NULL;
                         unsigned int alpn_len = 0;
                         SSL_get0_alpn_selected(con->ssl, &alpn, &alpn_len);
@@ -766,7 +779,9 @@ int she_connection_state_machine(she_server_t *srv, she_connection_t *con) {
 
                 if (con->is_http2) {
                     int h2_rc = she_http2_process_buffer(srv, con);
-                    if (h2_rc > 0) {
+                    if (h2_rc == 2) {
+                        done = 1;
+                    } else if (h2_rc > 0) {
                         con->state = SHE_CON_STATE_RESPONSE_START;
                     } else if (h2_rc < 0) {
                         if (!she_chunkqueue_is_empty(con->write_queue)) {

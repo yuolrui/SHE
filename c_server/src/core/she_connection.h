@@ -77,10 +77,14 @@ typedef struct she_connection {
     int request_count;
     int auth_verified;
     
-    /* Native OpenSSL TLS state */
+    /* Native OpenSSL TLS & mTLS state */
     SSL *ssl;
     int is_tls;
     int tls_handshake_done;
+    int mtls_verified;
+    char mtls_subject[128];
+    char mtls_spiffe_id[128];
+    char mtls_fingerprint[65];
 
     /* Non-blocking reverse proxy context (owned by mod_proxy) */
     void *proxy_ctx;

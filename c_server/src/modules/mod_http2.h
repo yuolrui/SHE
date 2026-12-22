@@ -73,6 +73,7 @@ she_plugin_t *mod_http2_plugin_init(void);
 void she_http2_cleanup_connection(she_server_t *srv, she_connection_t *con);
 int she_http2_upgrade_connection(she_server_t *srv, she_connection_t *con);
 int she_http2_process_buffer(she_server_t *srv, she_connection_t *con);
+int she_http2_complete_async_stream(she_server_t *srv, she_connection_t *con);
 void she_http2_pack_frame_header(uint8_t out[9], uint32_t length, uint8_t type,
                                  uint8_t flags, uint32_t stream_id);
 int she_http2_huffman_decode(const uint8_t *src, size_t src_len,

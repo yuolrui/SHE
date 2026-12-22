@@ -70,6 +70,8 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 "  \"http2_streams_total\": %" PRIu64 ",\n"
                 "  \"http2_frames_rx_total\": %" PRIu64 ",\n"
                 "  \"http2_frames_tx_total\": %" PRIu64 ",\n"
+                "  \"mtls_verified_total\": %" PRIu64 ",\n"
+                "  \"mtls_rejected_total\": %" PRIu64 ",\n"
                 "  \"websocket_handshakes_total\": %" PRIu64 ",\n"
                 "  \"websocket_active_sessions\": %u,\n"
                 "  \"websocket_frames_rx_total\": %" PRIu64 ",\n"
@@ -94,6 +96,7 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 snap.fcgi_requests, snap.fcgi_errors,
                 snap.h2_connections, snap.h2_streams,
                 snap.h2_frames_rx, snap.h2_frames_tx,
+                snap.mtls_verified, snap.mtls_rejected,
                 snap.ws_handshakes, snap.ws_active_sessions,
                 snap.ws_frames_rx, snap.ws_frames_tx,
                 snap.bytes_read, snap.bytes_written,
@@ -144,6 +147,12 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 "# HELP she_http2_frames_tx_total Cumulative outbound HTTP/2 binary frames transmitted\n"
                 "# TYPE she_http2_frames_tx_total counter\n"
                 "she_http2_frames_tx_total %" PRIu64 "\n"
+                "# HELP she_mtls_verified_total Cumulative verified X.509 mTLS client handshakes\n"
+                "# TYPE she_mtls_verified_total counter\n"
+                "she_mtls_verified_total %" PRIu64 "\n"
+                "# HELP she_mtls_rejected_total Cumulative rejected X.509 mTLS client handshakes\n"
+                "# TYPE she_mtls_rejected_total counter\n"
+                "she_mtls_rejected_total %" PRIu64 "\n"
                 "# HELP she_websocket_handshakes_total Cumulative RFC 6455 WebSocket upgrades\n"
                 "# TYPE she_websocket_handshakes_total counter\n"
                 "she_websocket_handshakes_total %" PRIu64 "\n"
@@ -184,6 +193,7 @@ static she_handler_t she_metrics_handle_subrequest_start(she_server_t *srv, she_
                 snap.fcgi_requests, snap.fcgi_errors,
                 snap.h2_connections, snap.h2_streams,
                 snap.h2_frames_rx, snap.h2_frames_tx,
+                snap.mtls_verified, snap.mtls_rejected,
                 snap.ws_handshakes, snap.ws_active_sessions,
                 snap.ws_frames_rx, snap.ws_frames_tx,
                 snap.bytes_read, snap.bytes_written,

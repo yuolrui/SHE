@@ -1,4 +1,5 @@
 #include "modules/mod_proxy.h"
+#include "modules/mod_http2.h"
 #include "core/she_server.h"
 #include "core/she_connection.h"
 #include "net/she_net.h"
@@ -86,6 +87,9 @@ static void proxy_finish_with_error(she_proxy_ctx_t *ctx, int status) {
     con->keep_alive = 0;
     she_generate_error_response(srv, con, status);
     she_stats_inc_status(srv, status);
+    if (con->is_http2) {
+        she_http2_complete_async_stream(srv, con);
+    }
     con->state = SHE_CON_STATE_RESPONSE_START;
     she_connection_state_machine(srv, con);
 }
@@ -176,7 +180,11 @@ static int is_hop_by_hop_request_header(const char *name) {
            strcasecmp(name, "Proxy-Authorization") == 0 ||
            strcasecmp(name, "X-Forwarded-For") == 0 ||
            strcasecmp(name, "X-Forwarded-Host") == 0 ||
-           strcasecmp(name, "X-Forwarded-Proto") == 0;
+           strcasecmp(name, "X-Forwarded-Proto") == 0 ||
+           strcasecmp(name, "X-SSL-Client-Verify") == 0 ||
+           strcasecmp(name, "X-SSL-Client-DN") == 0 ||
+           strcasecmp(name, "X-SSL-Client-SPIFFE") == 0 ||
+           strcasecmp(name, "X-SSL-Client-SHA256") == 0;
 }
 
 static int is_hop_by_hop_response_header(const char *key_start, size_t key_len) {
@@ -365,6 +373,9 @@ static void proxy_finish_with_response(she_proxy_ctx_t *ctx) {
     con->proxy_ctx = NULL;
     proxy_free_ctx(ctx);
 
+    if (con->is_http2) {
+        she_http2_complete_async_stream(srv, con);
+    }
     con->state = SHE_CON_STATE_RESPONSE_START;
     she_connection_state_machine(srv, con);
 }
@@ -560,20 +571,12 @@ static she_handler_t mod_proxy_subrequest_start(she_server_t *srv, she_connectio
         return SHE_HANDLER_GO_ON;
     }
 
-    if (con->is_http2) {
-        con->keep_alive = 0;
-        she_generate_error_response(srv, con, 501);
-        she_stats_inc_status(srv, 501);
-        con->state = SHE_CON_STATE_RESPONSE_START;
-        return SHE_HANDLER_FINISHED;
-    }
-
     const char *backend = srv->config.proxy_backend[0] ? srv->config.proxy_backend : "127.0.0.1:3000";
     char target_host[128] = {0};
     char target_port[16] = {0};
     if (parse_backend_host_port(backend, target_host, sizeof(target_host), target_port, sizeof(target_port)) != 0) {
         g_proxy_upstream_errors++;
-        con->keep_alive = 0;
+        if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
         she_stats_inc_status(srv, 502);
         con->state = SHE_CON_STATE_RESPONSE_START;
@@ -587,7 +590,7 @@ static she_handler_t mod_proxy_subrequest_start(she_server_t *srv, she_connectio
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(target_host, target_port, &hints, &res) != 0 || !res) {
         g_proxy_upstream_errors++;
-        con->keep_alive = 0;
+        if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
         she_stats_inc_status(srv, 502);
         con->state = SHE_CON_STATE_RESPONSE_START;
@@ -620,7 +623,7 @@ static she_handler_t mod_proxy_subrequest_start(she_server_t *srv, she_connectio
 
     if (ufd < 0) {
         g_proxy_upstream_errors++;
-        con->keep_alive = 0;
+        if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
         she_stats_inc_status(srv, 502);
         con->state = SHE_CON_STATE_RESPONSE_START;
@@ -672,6 +675,21 @@ static she_handler_t mod_proxy_subrequest_start(she_server_t *srv, she_connectio
         client_host,
         con->is_tls ? "https" : "http",
         srv->config.server_tag);
+    if (con->is_tls) {
+        she_buffer_append_printf(ctx->send_buf, "X-SSL-Client-Verify: %s\r\n",
+                                 con->mtls_verified ? "SUCCESS" : "NONE");
+        if (con->mtls_verified) {
+            if (con->mtls_subject[0]) {
+                she_buffer_append_printf(ctx->send_buf, "X-SSL-Client-DN: %s\r\n", con->mtls_subject);
+            }
+            if (con->mtls_spiffe_id[0]) {
+                she_buffer_append_printf(ctx->send_buf, "X-SSL-Client-SPIFFE: %s\r\n", con->mtls_spiffe_id);
+            }
+            if (con->mtls_fingerprint[0]) {
+                she_buffer_append_printf(ctx->send_buf, "X-SSL-Client-SHA256: %s\r\n", con->mtls_fingerprint);
+            }
+        }
+    }
 
     for (size_t i = 0; i < con->request.header_count; i++) {
         const char *k = she_buffer_cstr(con->request.headers[i].key);

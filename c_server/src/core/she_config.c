@@ -108,6 +108,14 @@ int she_config_load_file(she_server_config_t *cfg, const char *filepath) {
             snprintf(cfg->ssl_cert_file, sizeof(cfg->ssl_cert_file), "%s", val);
         } else if (strcmp(key, "ssl.key") == 0) {
             snprintf(cfg->ssl_key_file, sizeof(cfg->ssl_key_file), "%s", val);
+        } else if (strcmp(key, "ssl.client-ca") == 0) {
+            snprintf(cfg->ssl_client_ca_file, sizeof(cfg->ssl_client_ca_file), "%s", val);
+        } else if (strcmp(key, "ssl.verify-client") == 0) {
+            cfg->ssl_verify_client = atoi(val);
+        } else if (strcmp(key, "ssl.require-spiffe-prefix") == 0) {
+            snprintf(cfg->ssl_require_spiffe_prefix, sizeof(cfg->ssl_require_spiffe_prefix), "%s", val);
+        } else if (strcmp(key, "auth.mtls-allow") == 0) {
+            cfg->auth_mtls_allow = atoi(val);
         } else if (strcmp(key, "fastcgi.enable") == 0) {
             cfg->fastcgi_enabled = atoi(val);
         } else if (strcmp(key, "fastcgi.path") == 0) {

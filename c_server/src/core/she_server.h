@@ -53,11 +53,15 @@ typedef struct {
     /* Phase 4: Multi-Worker Process Model */
     int workers;                /* default: 1 */
 
-    /* Native OpenSSL TLS / HTTPS settings (mod_ssl) */
+    /* Native OpenSSL TLS / HTTPS & mTLS settings (mod_ssl / mod_mtls) */
     int ssl_enabled;
     int ssl_tls_port;           /* 0 = TLS on server.port, >0 = dedicated HTTPS listener port */
     char ssl_cert_file[256];
     char ssl_key_file[256];
+    char ssl_client_ca_file[256]; /* Optional CA PEM file for mTLS client verification */
+    int ssl_verify_client;        /* 0 = off, 1 = optional verify, 2 = require verified client cert */
+    char ssl_require_spiffe_prefix[128]; /* Optional SPIFFE URI SAN prefix check */
+    int auth_mtls_allow;          /* 0 = Basic Auth required, 1 = verified mTLS satisfies auth */
 
     /* FastCGI 1.0 TCP upstream gateway settings (mod_fastcgi) */
     int fastcgi_enabled;
@@ -116,6 +120,8 @@ typedef struct {
     uint64_t h2_streams;
     uint64_t h2_frames_rx;
     uint64_t h2_frames_tx;
+    uint64_t mtls_verified;
+    uint64_t mtls_rejected;
 } she_server_stats_t;
 
 typedef struct {
@@ -155,6 +161,8 @@ typedef struct {
     _Atomic uint64_t h2_streams;
     _Atomic uint64_t h2_frames_rx;
     _Atomic uint64_t h2_frames_tx;
+    _Atomic uint64_t mtls_verified;
+    _Atomic uint64_t mtls_rejected;
     _Atomic time_t start_time;
     _Atomic time_t last_reload_time;
 } she_shared_stats_t;
@@ -218,6 +226,8 @@ void she_stats_inc_h2_conn(she_server_t *srv);
 void she_stats_inc_h2_stream(she_server_t *srv);
 void she_stats_inc_h2_rx(she_server_t *srv);
 void she_stats_inc_h2_tx(she_server_t *srv);
+void she_stats_inc_mtls_verified(she_server_t *srv);
+void she_stats_inc_mtls_rejected(she_server_t *srv);
 void she_stats_snapshot(const she_server_t *srv, she_server_stats_t *out);
 
 /* Compatibility macros */

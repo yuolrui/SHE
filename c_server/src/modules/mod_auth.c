@@ -308,6 +308,9 @@ static she_handler_t mod_auth_subrequest_start(she_server_t *srv, she_connection
 
     if (mod_auth_verify_request(srv, con)) {
         con->auth_verified = 1;
+    } else if (srv->config.auth_mtls_allow && srv->config.ssl_verify_client >= 2 &&
+               con->is_tls && con->mtls_verified) {
+        con->auth_verified = 1;
     }
 
     if (!is_protected) {

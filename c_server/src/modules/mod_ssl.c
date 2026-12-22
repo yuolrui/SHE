@@ -1,8 +1,12 @@
 #include "modules/mod_ssl.h"
+#include "modules/mod_mtls.h"
 #include "core/she_server.h"
 #include "core/she_connection.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#include <openssl/evp.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +14,8 @@
 static SSL_CTX *g_ssl_ctx = NULL;
 static int g_ssl_cert_loaded = 0;
 static int g_ssl_alpn_h2 = 1;
+static int g_ssl_mtls_mode = 0;
+static int g_ssl_mtls_ca_loaded = 0;
 
 static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
                           const unsigned char *in, unsigned int inlen, void *arg) {
@@ -86,7 +92,10 @@ SSL_CTX *she_ssl_get_context(void) {
 
 int she_ssl_configure(const she_server_config_t *cfg) {
     g_ssl_cert_loaded = 0;
+    g_ssl_mtls_mode = 0;
+    g_ssl_mtls_ca_loaded = 0;
     if (!g_ssl_ctx) return -1;
+    SSL_CTX_set_verify(g_ssl_ctx, SSL_VERIFY_NONE, NULL);
     g_ssl_alpn_h2 = (cfg && cfg->http2_enabled) ? 1 : 0;
     if (!cfg || !cfg->ssl_enabled) return 0;
 
@@ -108,12 +117,138 @@ int she_ssl_configure(const she_server_config_t *cfg) {
         fprintf(stderr, "[ERROR] mod_ssl: Private key does not match certificate public key\n");
         return -1;
     }
+
+    if (cfg->ssl_verify_client > 0) {
+        if (!cfg->ssl_client_ca_file[0]) {
+            fprintf(stderr, "[ERROR] mod_ssl: ssl.verify-client=%d requires ssl.client-ca PEM file\n",
+                    cfg->ssl_verify_client);
+            return -1;
+        }
+        if (SSL_CTX_load_verify_locations(g_ssl_ctx, cfg->ssl_client_ca_file, NULL) != 1) {
+            fprintf(stderr, "[ERROR] mod_ssl: Failed to load client CA file '%s'\n", cfg->ssl_client_ca_file);
+            ERR_print_errors_fp(stderr);
+            return -1;
+        }
+        STACK_OF(X509_NAME) *ca_names = SSL_load_client_CA_file(cfg->ssl_client_ca_file);
+        if (ca_names) {
+            SSL_CTX_set_client_CA_list(g_ssl_ctx, ca_names);
+        }
+        int verify_flags = SSL_VERIFY_PEER;
+        if (cfg->ssl_verify_client >= 2) {
+            verify_flags |= SSL_VERIFY_FAIL_IF_NO_PEER_CERT | SSL_VERIFY_CLIENT_ONCE;
+        }
+        SSL_CTX_set_verify(g_ssl_ctx, verify_flags, NULL);
+        SSL_CTX_set_verify_depth(g_ssl_ctx, 4);
+        g_ssl_mtls_mode = cfg->ssl_verify_client;
+        g_ssl_mtls_ca_loaded = 1;
+    }
+
     g_ssl_cert_loaded = 1;
     return 0;
 }
 
 int she_ssl_is_ready(void) {
     return (g_ssl_ctx != NULL && g_ssl_cert_loaded);
+}
+
+static void sanitize_x509_text(char *buf, size_t max_len) {
+    if (!buf || max_len == 0) return;
+    buf[max_len - 1] = '\0';
+    for (size_t i = 0; buf[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c < 0x20 || c == 0x7f) {
+            buf[i] = ' ';
+        }
+    }
+}
+
+int she_ssl_inspect_peer_certificate(she_server_t *srv, she_connection_t *con) {
+    if (!con || !con->ssl) return 0;
+    con->mtls_verified = 0;
+    con->mtls_subject[0] = '\0';
+    con->mtls_spiffe_id[0] = '\0';
+    con->mtls_fingerprint[0] = '\0';
+
+    int verify_mode = srv ? srv->config.ssl_verify_client : 0;
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    X509 *peer = SSL_get1_peer_certificate(con->ssl);
+#else
+    X509 *peer = SSL_get_peer_certificate(con->ssl);
+#endif
+    if (!peer) {
+        if (verify_mode >= 2) {
+            she_stats_inc_mtls_rejected(srv);
+            she_mtls_record_handshake(0, "NO_CLIENT_CERT", "", "");
+            return -1;
+        }
+        return 0;
+    }
+
+    X509_NAME *subj = X509_get_subject_name(peer);
+    if (subj) {
+        X509_NAME_oneline(subj, con->mtls_subject, (int)sizeof(con->mtls_subject));
+        sanitize_x509_text(con->mtls_subject, sizeof(con->mtls_subject));
+    }
+
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int dlen = 0;
+    if (X509_digest(peer, EVP_sha256(), digest, &dlen) == 1) {
+        for (unsigned int i = 0; i < dlen && i < 32; i++) {
+            snprintf(con->mtls_fingerprint + i * 2, 3, "%02x", digest[i]);
+        }
+        con->mtls_fingerprint[64] = '\0';
+    }
+
+    GENERAL_NAMES *sans = (GENERAL_NAMES *)X509_get_ext_d2i(peer, NID_subject_alt_name, NULL, NULL);
+    if (sans) {
+        int n = sk_GENERAL_NAME_num(sans);
+        for (int i = 0; i < n; i++) {
+            const GENERAL_NAME *gn = sk_GENERAL_NAME_value(sans, i);
+            if (gn && gn->type == GEN_URI && gn->d.uniformResourceIdentifier) {
+                const unsigned char *udata = ASN1_STRING_get0_data(gn->d.uniformResourceIdentifier);
+                int ulen = ASN1_STRING_length(gn->d.uniformResourceIdentifier);
+                if (udata && ulen > 0) {
+                    size_t copy_len = (size_t)ulen;
+                    if (copy_len >= sizeof(con->mtls_spiffe_id)) copy_len = sizeof(con->mtls_spiffe_id) - 1;
+                    if (con->mtls_spiffe_id[0] == '\0' ||
+                        (copy_len >= 9 && strncasecmp((const char *)udata, "spiffe://", 9) == 0)) {
+                        memcpy(con->mtls_spiffe_id, udata, copy_len);
+                        con->mtls_spiffe_id[copy_len] = '\0';
+                        sanitize_x509_text(con->mtls_spiffe_id, sizeof(con->mtls_spiffe_id));
+                        if (strncasecmp(con->mtls_spiffe_id, "spiffe://", 9) == 0) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        sk_GENERAL_NAME_pop_free(sans, GENERAL_NAME_free);
+    }
+
+    X509_free(peer);
+
+    long vres = SSL_get_verify_result(con->ssl);
+    int spiffe_ok = 1;
+    if (srv && srv->config.ssl_require_spiffe_prefix[0] != '\0') {
+        size_t plen = strlen(srv->config.ssl_require_spiffe_prefix);
+        spiffe_ok = (strncmp(con->mtls_spiffe_id, srv->config.ssl_require_spiffe_prefix, plen) == 0);
+    }
+
+    if ((verify_mode == 0 || vres == X509_V_OK) && spiffe_ok) {
+        if (verify_mode > 0) {
+            con->mtls_verified = 1;
+            she_stats_inc_mtls_verified(srv);
+            she_mtls_record_handshake(1, con->mtls_subject, con->mtls_spiffe_id, con->mtls_fingerprint);
+        }
+        return 0;
+    }
+
+    she_stats_inc_mtls_rejected(srv);
+    she_mtls_record_handshake(0, con->mtls_subject, con->mtls_spiffe_id, con->mtls_fingerprint);
+    if (verify_mode >= 2) {
+        return -1;
+    }
+    return 0;
 }
 
 static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_t *con, void *p_data) {
@@ -145,6 +280,8 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
         const char *alpn_text = g_ssl_alpn_h2 ? "h2, http/1.1" : "http/1.1";
 
         if (is_json) {
+            const char *verify_str = (g_ssl_mtls_mode >= 2) ? "require"
+                                   : (g_ssl_mtls_mode == 1 ? "optional" : "off");
             body_len = snprintf(body, sizeof(body),
                 "{\n"
                 "  \"module\": \"mod_ssl\",\n"
@@ -153,6 +290,9 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 "  \"tls_port\": %d,\n"
                 "  \"cert_loaded\": %s,\n"
                 "  \"connection_encrypted\": %s,\n"
+                "  \"mtls_verify_mode\": \"%s\",\n"
+                "  \"mtls_ca_loaded\": %s,\n"
+                "  \"connection_mtls_verified\": %s,\n"
                 "  \"tls_termination\": \"%s\",\n"
                 "  \"openssl_version\": \"%s\",\n"
                 "  \"min_tls_version\": \"TLSv1.2\",\n"
@@ -169,6 +309,9 @@ static she_handler_t mod_ssl_subrequest_start(she_server_t *srv, she_connection_
                 tls_port,
                 g_ssl_cert_loaded ? "true" : "false",
                 conn_tls ? "true" : "false",
+                verify_str,
+                g_ssl_mtls_ca_loaded ? "true" : "false",
+                con->mtls_verified ? "true" : "false",
                 listener_tls ? "native-openssl" : "external-https-reverse-proxy",
                 OpenSSL_version(OPENSSL_VERSION),
                 alpn_json);

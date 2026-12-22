@@ -194,7 +194,7 @@ const PRESETS = [
     method: 'GET',
     path: '/h2-status?json=1',
     headers: {},
-    desc: 'mod_http2 RFC 9113 h2c & TLS ALPN h2 framing engine, HPACK Huffman decoder, multiplexed streams & SETTINGS.',
+    desc: 'mod_http2 RFC 9113 h2c & TLS ALPN h2 framing engine, HPACK Huffman decoder, WINDOW_UPDATE flow control, and async /proxy & /fastcgi bridging.',
   },
   {
     name: 'WASM Edge Fibonacci (mod_wasm)',
@@ -618,7 +618,7 @@ const PRESETS = [
     method: 'GET',
     path: '/mtls-status?json=1',
     headers: {},
-    desc: 'Inspects Mutual TLS SPIFFE trust domain, OCSP stapling status, and X.509 client verification counters.',
+    desc: 'Inspects real OpenSSL X.509 client-CA mTLS mode (off/optional/require), SPIFFE URI SAN extraction, SHA-256 fingerprints, and current TLS peer identity.',
   },
   {
     name: 'Verify SPIFFE mTLS Cert (/mtls/verify)',
@@ -626,7 +626,7 @@ const PRESETS = [
     method: 'GET',
     path: '/mtls/verify?spiffe_id=spiffe://she.mesh/ns/prod/sa/api-gateway',
     headers: {},
-    desc: 'Executes OpenSSL 3.0 EVP SHA-256 certificate chain verification against the SHE mesh SPIFFE trust domain.',
+    desc: 'Validates a SPIFFE ID against trust domain via OpenSSL EVP SHA-256 alongside live handshake X-SSL-Client-* / SSL_CLIENT_* upstream identity.',
   },
   {
     name: 'Cloud Mesh Sidecar (/cloud-mesh-status)',

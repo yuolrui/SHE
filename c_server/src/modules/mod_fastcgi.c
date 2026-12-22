@@ -1,4 +1,5 @@
 #include "modules/mod_fastcgi.h"
+#include "modules/mod_http2.h"
 #include "core/she_server.h"
 #include "core/she_connection.h"
 #include "net/she_net.h"
@@ -157,13 +158,19 @@ int she_fastcgi_build_request_stream(const she_server_t *srv, const she_connecti
     she_fastcgi_encode_param(params, "QUERY_STRING", query ? query : "");
     she_fastcgi_encode_param(params, "CONTENT_TYPE", ctype ? ctype : "");
     she_fastcgi_encode_param(params, "CONTENT_LENGTH", body_len > 0 ? cl_str : "");
-    she_fastcgi_encode_param(params, "SERVER_PROTOCOL", "HTTP/1.1");
+    she_fastcgi_encode_param(params, "SERVER_PROTOCOL", con->is_http2 ? "HTTP/2.0" : "HTTP/1.1");
     she_fastcgi_encode_param(params, "SERVER_SOFTWARE", srv->config.server_tag);
     she_fastcgi_encode_param(params, "SERVER_NAME", (host && *host) ? host : "localhost");
     she_fastcgi_encode_param(params, "SERVER_PORT", port_str);
     she_fastcgi_encode_param(params, "REMOTE_ADDR", con->client_ip[0] ? con->client_ip : "127.0.0.1");
     if (con->is_tls) {
         she_fastcgi_encode_param(params, "HTTPS", "on");
+        she_fastcgi_encode_param(params, "SSL_CLIENT_VERIFY", con->mtls_verified ? "SUCCESS" : "NONE");
+        if (con->mtls_verified) {
+            if (con->mtls_subject[0]) she_fastcgi_encode_param(params, "SSL_CLIENT_S_DN", con->mtls_subject);
+            if (con->mtls_spiffe_id[0]) she_fastcgi_encode_param(params, "SSL_CLIENT_SAN_URI", con->mtls_spiffe_id);
+            if (con->mtls_fingerprint[0]) she_fastcgi_encode_param(params, "SSL_CLIENT_FINGERPRINT", con->mtls_fingerprint);
+        }
     }
 
     for (size_t i = 0; i < con->request.header_count; i++) {
@@ -405,6 +412,9 @@ static void fcgi_finish_with_error(she_fcgi_ctx_t *ctx, int status) {
     con->keep_alive = 0;
     she_generate_error_response(srv, con, status);
     she_stats_inc_status(srv, status);
+    if (con->is_http2) {
+        she_http2_complete_async_stream(srv, con);
+    }
     con->state = SHE_CON_STATE_RESPONSE_START;
     she_connection_state_machine(srv, con);
 }
@@ -481,6 +491,9 @@ static void fcgi_finish_with_response(she_fcgi_ctx_t *ctx) {
     con->fcgi_ctx = NULL;
     fcgi_free_ctx(ctx);
 
+    if (con->is_http2) {
+        she_http2_complete_async_stream(srv, con);
+    }
     con->state = SHE_CON_STATE_RESPONSE_START;
     she_connection_state_machine(srv, con);
 }
@@ -795,22 +808,13 @@ static she_handler_t mod_fastcgi_subrequest_start(she_server_t *srv, she_connect
         return SHE_HANDLER_GO_ON;
     }
 
-    /* HTTP/2 multiplexed streams use synchronous dispatch; fastcgi tcp dispatch requires HTTP/1.1 epoll fd parking */
-    if (con->is_http2) {
-        con->keep_alive = 0;
-        she_generate_error_response(srv, con, 501);
-        she_stats_inc_status(srv, 501);
-        con->state = SHE_CON_STATE_RESPONSE_START;
-        return SHE_HANDLER_FINISHED;
-    }
-
     char target_host[128] = {0};
     char target_port[16] = {0};
     if (parse_fcgi_backend_host_port(srv->config.fastcgi_backend,
                                      target_host, sizeof(target_host),
                                      target_port, sizeof(target_port)) != 0) {
         she_stats_inc_fcgi_err(srv);
-        con->keep_alive = 0;
+        if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
         she_stats_inc_status(srv, 502);
         con->state = SHE_CON_STATE_RESPONSE_START;
@@ -824,7 +828,7 @@ static she_handler_t mod_fastcgi_subrequest_start(she_server_t *srv, she_connect
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(target_host, target_port, &hints, &res) != 0 || !res) {
         she_stats_inc_fcgi_err(srv);
-        con->keep_alive = 0;
+        if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
         she_stats_inc_status(srv, 502);
         con->state = SHE_CON_STATE_RESPONSE_START;
@@ -857,7 +861,7 @@ static she_handler_t mod_fastcgi_subrequest_start(she_server_t *srv, she_connect
 
     if (ufd < 0) {
         she_stats_inc_fcgi_err(srv);
-        con->keep_alive = 0;
+        if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
         she_stats_inc_status(srv, 502);
         con->state = SHE_CON_STATE_RESPONSE_START;

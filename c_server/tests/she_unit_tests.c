@@ -695,6 +695,32 @@ static void test_auth_and_vhost_hardening(void) {
         she_connection_free(con);
     }
 
+    /* auth.mtls-allow must remain fail-closed over plaintext, and grant on verified mTLS with ssl.verify-client>=2 */
+    {
+        srv->config.ssl_verify_client = 2;
+        srv->config.auth_mtls_allow = 1;
+
+        she_connection_t *plain_con = she_connection_init(-1, NULL);
+        plain_con->is_tls = 0;
+        plain_con->mtls_verified = 1;
+        size_t hlen = 0;
+        const char *mreq = "GET /server-status HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        SHE_TEST_ASSERT(she_http_request_parse(&plain_con->request, mreq, strlen(mreq), &hlen) == 1, "parse mtls-allow plaintext req");
+        she_handler_t res_p = she_plugins_call_handle_subrequest_start(srv, plain_con);
+        SHE_TEST_ASSERT(res_p == SHE_HANDLER_FINISHED && plain_con->http_status == 401,
+                        "auth.mtls-allow ignores mtls_verified on non-TLS connection");
+        she_connection_free(plain_con);
+
+        she_connection_t *tls_con = she_connection_init(-1, NULL);
+        tls_con->is_tls = 1;
+        tls_con->mtls_verified = 1;
+        SHE_TEST_ASSERT(she_http_request_parse(&tls_con->request, mreq, strlen(mreq), &hlen) == 1, "parse mtls-allow TLS req");
+        she_handler_t res_t = she_plugins_call_handle_subrequest_start(srv, tls_con);
+        SHE_TEST_ASSERT(res_t == SHE_HANDLER_FINISHED && tls_con->http_status == 200 && tls_con->auth_verified == 1,
+                        "auth.mtls-allow grants access when TLS client cert verified under ssl.verify-client=2");
+        she_connection_free(tls_con);
+    }
+
     she_plugins_cleanup(srv);
     free(srv);
 }
@@ -894,6 +920,24 @@ static void test_fastcgi_protocol_and_cgi_parser(void) {
     }
     SHE_TEST_ASSERT(saw_custom == 1 && saw_auth == 0,
                     "FastCGI encodes HTTP_X_CUSTOM_HDR and strips SHE Authorization header");
+
+    /* Verify TLS + mTLS + HTTP/2 propagate HTTPS, HTTP/2.0, and SSL_CLIENT_* FastCGI params */
+    con->is_tls = 1;
+    con->is_http2 = 1;
+    con->mtls_verified = 1;
+    snprintf(con->mtls_subject, sizeof(con->mtls_subject), "/CN=fcgi-client");
+    snprintf(con->mtls_spiffe_id, sizeof(con->mtls_spiffe_id), "spiffe://she.mesh/ns/prod/sa/fcgi");
+    snprintf(con->mtls_fingerprint, sizeof(con->mtls_fingerprint), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    SHE_TEST_ASSERT(she_fastcgi_build_request_stream(srv, con, 1, stream) == 0,
+                    "build FastCGI stream with TLS mTLS + HTTP/2 attributes");
+    const uint8_t *sb_tls = (const uint8_t *)she_buffer_cstr(stream);
+    size_t slen_tls = she_buffer_len(stream);
+    SHE_TEST_ASSERT(memmem(sb_tls, slen_tls, "HTTP/2.0", 8) != NULL &&
+                    memmem(sb_tls, slen_tls, "SSL_CLIENT_VERIFY", 17) != NULL &&
+                    memmem(sb_tls, slen_tls, "SSL_CLIENT_SAN_URI", 18) != NULL &&
+                    memmem(sb_tls, slen_tls, "spiffe://she.mesh/ns/prod/sa/fcgi", 33) != NULL,
+                    "FastCGI encodes HTTP/2.0 protocol and SSL_CLIENT_* mTLS attributes");
+
     she_buffer_free(stream);
     she_connection_free(con);
     free(srv);
@@ -1084,6 +1128,24 @@ static void test_http2_hpack_huffman_and_framing(void) {
     she_stats_snapshot(srv, &snap);
     SHE_TEST_ASSERT(snap.h2_connections == 1 && snap.h2_streams >= 2 && snap.h2_frames_rx >= 4 && snap.h2_frames_tx >= 6,
                     "shared-memory telemetry aggregates HTTP/2 connections, streams, and RX/TX frames");
+
+    /* WINDOW_UPDATE connection window increment + RFC 9113 flow-control overflow GOAWAY */
+    she_chunkqueue_reset(con->write_queue);
+    uint8_t wu_ok[13];
+    she_http2_pack_frame_header(wu_ok, 4, SHE_H2_FRAME_WINDOW_UPDATE, SHE_H2_FLAG_NONE, 0);
+    uint32_t inc_ok = htonl(1024U);
+    memcpy(wu_ok + 9, &inc_ok, 4);
+    she_buffer_append_string_len(con->read_buf, (const char *)wu_ok, sizeof(wu_ok));
+    SHE_TEST_ASSERT(she_http2_process_buffer(srv, con) == 0,
+                    "valid connection WINDOW_UPDATE increments send window without error");
+
+    uint8_t wu_ovf[13];
+    she_http2_pack_frame_header(wu_ovf, 4, SHE_H2_FRAME_WINDOW_UPDATE, SHE_H2_FLAG_NONE, 0);
+    uint32_t inc_ovf = htonl(0x7FFFFFFFU);
+    memcpy(wu_ovf + 9, &inc_ovf, 4);
+    she_buffer_append_string_len(con->read_buf, (const char *)wu_ovf, sizeof(wu_ovf));
+    SHE_TEST_ASSERT(she_http2_process_buffer(srv, con) == -1 && con->keep_alive == 0,
+                    "WINDOW_UPDATE overflow > 2^31-1 rejected with FLOW_CONTROL_ERROR GOAWAY");
 
     she_http2_cleanup_connection(srv, con);
     g_she_shared_stats = NULL;

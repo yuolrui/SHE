@@ -371,6 +371,20 @@ void she_stats_inc_h2_tx(she_server_t *srv) {
     }
 }
 
+void she_stats_inc_mtls_verified(she_server_t *srv) {
+    if (srv) srv->stats.mtls_verified++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->mtls_verified, 1ULL, memory_order_relaxed);
+    }
+}
+
+void she_stats_inc_mtls_rejected(she_server_t *srv) {
+    if (srv) srv->stats.mtls_rejected++;
+    if (g_she_shared_stats) {
+        atomic_fetch_add_explicit(&g_she_shared_stats->mtls_rejected, 1ULL, memory_order_relaxed);
+    }
+}
+
 void she_stats_snapshot(const she_server_t *srv, she_server_stats_t *out) {
     if (!out) return;
     if (srv) {
@@ -429,6 +443,8 @@ void she_stats_snapshot(const she_server_t *srv, she_server_stats_t *out) {
         out->h2_streams = atomic_load_explicit(&g_she_shared_stats->h2_streams, memory_order_relaxed);
         out->h2_frames_rx = atomic_load_explicit(&g_she_shared_stats->h2_frames_rx, memory_order_relaxed);
         out->h2_frames_tx = atomic_load_explicit(&g_she_shared_stats->h2_frames_tx, memory_order_relaxed);
+        out->mtls_verified = atomic_load_explicit(&g_she_shared_stats->mtls_verified, memory_order_relaxed);
+        out->mtls_rejected = atomic_load_explicit(&g_she_shared_stats->mtls_rejected, memory_order_relaxed);
         out->worker_restarts = atomic_load_explicit(&g_she_shared_stats->worker_restarts, memory_order_relaxed);
         uint32_t w_act = atomic_load_explicit(&g_she_shared_stats->active_workers, memory_order_relaxed);
         if (w_act > 0) out->active_workers = w_act;

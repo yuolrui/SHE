@@ -145,6 +145,10 @@ def write_test_conf(tmp_dir: str, port: int, extra_lines: list[str], bind_ip: st
         "ssl.tls-port",
         "ssl.cert",
         "ssl.key",
+        "ssl.client-ca",
+        "ssl.verify-client",
+        "ssl.require-spiffe-prefix",
+        "auth.mtls-allow",
         "proxy.enable",
         "proxy.path",
         "proxy.backend",
@@ -1466,6 +1470,484 @@ def test_http2_h2c_and_alpn_tls(tmp_dir: str) -> None:
     print("  [PASS] HTTP/2 RFC 9113 (h2c prior-knowledge & TLS ALPN h2, HPACK, Auth, static DATA & GOAWAY)")
 
 
+def hpack_encode_post_headers(
+    path: str,
+    authority: str,
+    content_length: int,
+    scheme: str = "http",
+    auth: str | None = None,
+    content_type: str = "application/json",
+) -> bytes:
+    out = bytearray()
+    out.append(0x83)  # :method POST
+    out.append(0x87 if scheme == "https" else 0x86)  # :scheme https/http
+    out.append(0x04)  # :path literal without indexing
+    out.extend(hpack_encode_lit_str(path.encode("ascii")))
+    out.append(0x01)  # :authority literal without indexing
+    out.extend(hpack_encode_lit_str(authority.encode("ascii")))
+    out.extend(b"\x0f\x10")  # content-type (static index 31 = 15 + 16)
+    out.extend(hpack_encode_lit_str(content_type.encode("ascii")))
+    out.extend(b"\x0f\x0d")  # content-length (static index 28 = 15 + 13)
+    out.extend(hpack_encode_lit_str(str(content_length).encode("ascii")))
+    if auth:
+        out.extend(b"\x0f\x08")  # authorization (static index 23 = 15 + 8)
+        out.extend(hpack_encode_lit_str(auth.encode("ascii")))
+    return bytes(out)
+
+
+def pem_sha256_fp(pem_path: str) -> str:
+    with open(pem_path, "r", encoding="ascii") as f:
+        lines = [ln.strip() for ln in f if not ln.strip().startswith("-----")]
+    der = base64.b64decode("".join(lines))
+    return hashlib.sha256(der).hexdigest()
+
+
+def test_real_openssl_mtls(tmp_dir: str) -> None:
+    srv_cert, srv_key = generate_self_signed_cert(tmp_dir)
+    ca_cert = os.path.join(tmp_dir, "mtls_ca_cert.pem")
+    ca_key = os.path.join(tmp_dir, "mtls_ca_key.pem")
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-keyout", ca_key, "-out", ca_cert, "-days", "2", "-nodes",
+            "-subj", "/CN=SHE-E2E-Client-CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+    def issue_client_cert(prefix: str, sign_ca_cert: str, sign_ca_key: str, cn: str, san_uri: str) -> tuple[str, str]:
+        csr = os.path.join(tmp_dir, f"{prefix}.csr")
+        key = os.path.join(tmp_dir, f"{prefix}_key.pem")
+        cert = os.path.join(tmp_dir, f"{prefix}_cert.pem")
+        ext = os.path.join(tmp_dir, f"{prefix}_ext.cnf")
+        subprocess.run(
+            [
+                "openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                "-keyout", key, "-out", csr, "-nodes", "-subj", f"/CN={cn}",
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        with open(ext, "w", encoding="ascii") as ef:
+            ef.write(f"basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:{san_uri}\n")
+        subprocess.run(
+            [
+                "openssl", "x509", "-req", "-in", csr,
+                "-CA", sign_ca_cert, "-CAkey", sign_ca_key, "-CAcreateserial",
+                "-out", cert, "-days", "2", "-extfile", ext,
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return cert, key
+
+    valid_spiffe = "spiffe://she.mesh/ns/prod/sa/e2e-client"
+    valid_cert, valid_key = issue_client_cert("valid_client", ca_cert, ca_key, "e2e-spiffe-client", valid_spiffe)
+    valid_fp = pem_sha256_fp(valid_cert)
+
+    wrong_cert, wrong_key = issue_client_cert(
+        "wrong_spiffe", ca_cert, ca_key, "e2e-wrong-san", "https://wrong.example/id"
+    )
+
+    rogue_ca_cert = os.path.join(tmp_dir, "rogue_ca_cert.pem")
+    rogue_ca_key = os.path.join(tmp_dir, "rogue_ca_key.pem")
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-keyout", rogue_ca_key, "-out", rogue_ca_cert, "-days", "2", "-nodes",
+            "-subj", "/CN=SHE-Rogue-CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    rogue_cert, rogue_key = issue_client_cert("rogue_client", rogue_ca_cert, rogue_ca_key, "e2e-rogue", valid_spiffe)
+
+    captured_proxy_hdrs: list[dict[str, str]] = []
+
+    class MtlsUpstream(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_GET(self) -> None:
+            hdrs = {
+                "verify": self.headers.get("X-SSL-Client-Verify", ""),
+                "dn": self.headers.get("X-SSL-Client-DN", ""),
+                "spiffe": self.headers.get("X-SSL-Client-SPIFFE", ""),
+                "sha256": self.headers.get("X-SSL-Client-SHA256", ""),
+            }
+            captured_proxy_hdrs.append(hdrs)
+            body = json.dumps(hdrs).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MtlsUpstream)
+    upstream_port = upstream.server_address[1]
+    t = threading.Thread(target=upstream.serve_forever, daemon=True)
+    t.start()
+
+    http_port = pick_free_port()
+    tls_port = pick_free_port()
+    conf = write_test_conf(
+        tmp_dir,
+        http_port,
+        [
+            "ssl.enable = 1",
+            f"ssl.tls-port = {tls_port}",
+            f'ssl.cert = "{srv_cert}"',
+            f'ssl.key = "{srv_key}"',
+            f'ssl.client-ca = "{ca_cert}"',
+            "ssl.verify-client = 2",
+            'ssl.require-spiffe-prefix = "spiffe://she.mesh/"',
+            "auth.mtls-allow = 1",
+            "proxy.enable = 1",
+            'proxy.path = "/proxy"',
+            f'proxy.backend = "127.0.0.1:{upstream_port}"',
+        ],
+    )
+    proc = start_she(
+        conf,
+        http_port,
+        tls_port=tls_port,
+        env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS},
+    )
+
+    def attempt_mtls_reject(label: str, client_cert: str | None = None, client_key: str | None = None) -> None:
+        ctx = ssl.create_default_context(cafile=srv_cert)
+        if client_cert and client_key:
+            ctx.load_cert_chain(certfile=client_cert, keyfile=client_key)
+        try:
+            with socket.create_connection(("127.0.0.1", tls_port), timeout=4) as raw_s:
+                with ctx.wrap_socket(raw_s, server_hostname="127.0.0.1") as ss:
+                    ss.sendall(b"GET /mtls-status?json=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                    code, _, _ = read_http_response(ss)
+                    raise AssertionError(f"{label} unexpectedly succeeded with HTTP {code}")
+        except (ssl.SSLError, OSError, AssertionError) as exc:
+            if "unexpectedly succeeded" in str(exc):
+                raise
+
+    try:
+        # 1. Plaintext HTTP cannot use auth.mtls-allow and remains 401
+        c_plain, _, _ = raw_http_request(
+            http_port,
+            b"GET /mtls-status?json=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_plain, 401, "plaintext /mtls-status stays 401 even with auth.mtls-allow = 1")
+
+        # 2. Missing cert, rogue CA cert, and wrong SPIFFE SAN must all fail TLS verification
+        attempt_mtls_reject("missing client cert")
+        attempt_mtls_reject("rogue CA client cert", rogue_cert, rogue_key)
+        attempt_mtls_reject("non-matching SPIFFE SAN client cert", wrong_cert, wrong_key)
+
+        # 3. Valid SPIFFE mTLS cert authenticates without Basic Auth and propagates verified headers
+        ctx_ok = ssl.create_default_context(cafile=srv_cert)
+        ctx_ok.load_cert_chain(certfile=valid_cert, keyfile=valid_key)
+        with socket.create_connection(("127.0.0.1", tls_port), timeout=5) as raw_ok:
+            with ctx_ok.wrap_socket(raw_ok, server_hostname="127.0.0.1") as ss_ok:
+                ss_ok.sendall(b"GET /mtls-status?json=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                c_ok, _, body_ok = read_http_response(ss_ok)
+                assert_eq(c_ok, 200, "valid OpenSSL SPIFFE mTLS accesses /mtls-status?json=1 without Basic Auth")
+                j_mtls = json.loads(body_ok.decode("utf-8"))
+                assert_eq(j_mtls["verify_client_mode"], "require", "verify_client_mode reports require")
+                assert_eq(j_mtls["auth_mtls_allow"], True, "auth_mtls_allow reports True")
+                assert_eq(j_mtls["current_connection"]["tls"], True, "current_connection.tls True")
+                assert_eq(j_mtls["current_connection"]["mtls_verified"], True, "current_connection.mtls_verified True")
+                assert_eq(j_mtls["current_connection"]["spiffe_id"], valid_spiffe, "verified SPIFFE SAN URI extracted")
+                assert_eq(j_mtls["current_connection"]["sha256_fp"], valid_fp, "verified X.509 SHA-256 fingerprint matches")
+                assert "e2e-spiffe-client" in j_mtls["current_connection"]["subject"], "Subject DN CN extracted"
+
+                # Proxy with spoofed X-SSL-Client-* headers -> SHE must strip spoofed headers and forward real cert identity
+                ss_ok.sendall(
+                    b"GET /proxy/mtls-check HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"X-SSL-Client-Verify: SPOOFED\r\n"
+                    b"X-SSL-Client-SPIFFE: spiffe://evil.attacker/admin\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                c_px, _, body_px = read_http_response(ss_ok)
+                assert_eq(c_px, 200, "authenticated mTLS /proxy/mtls-check returns 200")
+                j_px = json.loads(body_px.decode("utf-8"))
+                assert_eq(j_px["verify"], "SUCCESS", "upstream X-SSL-Client-Verify == SUCCESS")
+                assert_eq(j_px["spiffe"], valid_spiffe, "spoofed X-SSL-Client-SPIFFE stripped and replaced with verified SPIFFE")
+                assert_eq(j_px["sha256"], valid_fp, "upstream X-SSL-Client-SHA256 matches cert fingerprint")
+                assert "e2e-spiffe-client" in j_px["dn"], "upstream X-SSL-Client-DN propagated"
+    finally:
+        stop_proc(proc)
+        upstream.shutdown()
+        upstream.server_close()
+
+    print("  [PASS] Real OpenSSL mTLS (CA verification, SPIFFE SAN enforcement, auth bypass, X-SSL-Client-* anti-spoof forwarding)")
+
+
+def test_http2_upstream_proxy_and_fastcgi(tmp_dir: str) -> None:
+    import socketserver
+
+    class H2HttpUpstream(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = json.dumps(
+                {
+                    "upstream": "http",
+                    "path": self.path,
+                    "xfp": self.headers.get("X-Forwarded-Proto", ""),
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            cl = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(cl)
+            body = json.dumps(
+                {
+                    "upstream": "http",
+                    "path": self.path,
+                    "echo": raw.decode("utf-8", errors="replace"),
+                }
+            ).encode("utf-8")
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class H2FcgiHandler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            buf = bytearray()
+            params_raw = bytearray()
+            stdin_raw = bytearray()
+            req_id = 1
+            seen_stdin_end = False
+
+            while not seen_stdin_end:
+                while len(buf) < 8:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                ver, rtype, rid, clen, plen, _ = struct.unpack("!BBHHBB", buf[:8])
+                if ver != 1:
+                    return
+                total = 8 + clen + plen
+                while len(buf) < total:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                payload = bytes(buf[8 : 8 + clen])
+                del buf[:total]
+                req_id = rid
+
+                if rtype == 4:
+                    params_raw.extend(payload)
+                elif rtype == 5:
+                    if clen == 0:
+                        seen_stdin_end = True
+                    else:
+                        stdin_raw.extend(payload)
+
+            params = fcgi_decode_params(bytes(params_raw))
+            method = params.get("REQUEST_METHOD", "GET")
+            if method == "POST":
+                resp_body = json.dumps(
+                    {
+                        "upstream": "fcgi",
+                        "serverProtocol": params.get("SERVER_PROTOCOL", ""),
+                        "https": params.get("HTTPS", ""),
+                        "pathInfo": params.get("PATH_INFO", ""),
+                        "echo": bytes(stdin_raw).decode("utf-8", errors="replace"),
+                    }
+                ).encode("utf-8")
+                cgi = b"Status: 201 Created\r\nContent-Type: application/json\r\n\r\n" + resp_body
+            else:
+                resp_body = json.dumps(
+                    {
+                        "upstream": "fcgi",
+                        "serverProtocol": params.get("SERVER_PROTOCOL", ""),
+                        "https": params.get("HTTPS", ""),
+                        "pathInfo": params.get("PATH_INFO", ""),
+                        "query": params.get("QUERY_STRING", ""),
+                    }
+                ).encode("utf-8")
+                cgi = b"Status: 200 OK\r\nContent-Type: application/json\r\n\r\n" + resp_body
+
+            end_body = struct.pack("!IB3x", 0, 0)
+            self.request.sendall(
+                fcgi_pack_record(6, req_id, cgi)
+                + fcgi_pack_record(6, req_id, b"")
+                + fcgi_pack_record(3, req_id, end_body)
+            )
+
+    class ThreadingTCP(socketserver.ThreadingMixIn, socketserver.TCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    http_up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H2HttpUpstream)
+    http_up_port = http_up.server_address[1]
+    t_http = threading.Thread(target=http_up.serve_forever, daemon=True)
+    t_http.start()
+
+    fcgi_up = ThreadingTCP(("127.0.0.1", 0), H2FcgiHandler)
+    fcgi_up_port = fcgi_up.server_address[1]
+    t_fcgi = threading.Thread(target=fcgi_up.serve_forever, daemon=True)
+    t_fcgi.start()
+
+    cert_path, key_path = generate_self_signed_cert(tmp_dir)
+    h2_http_port = pick_free_port()
+    h2_tls_port = pick_free_port()
+    conf = write_test_conf(
+        tmp_dir,
+        h2_http_port,
+        [
+            "http2.enable = 1",
+            "ssl.enable = 1",
+            f"ssl.tls-port = {h2_tls_port}",
+            f'ssl.cert = "{cert_path}"',
+            f'ssl.key = "{key_path}"',
+            "proxy.enable = 1",
+            'proxy.path = "/proxy"',
+            f'proxy.backend = "127.0.0.1:{http_up_port}"',
+            "fastcgi.enable = 1",
+            'fastcgi.path = "/fastcgi"',
+            f'fastcgi.backend = "127.0.0.1:{fcgi_up_port}"',
+        ],
+    )
+    proc = start_she(
+        conf,
+        h2_http_port,
+        tls_port=h2_tls_port,
+        env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS},
+    )
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+
+    def h2_handshake(sock: socket.socket) -> None:
+        sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        sock.sendall(h2_pack_frame(0x04, 0x00, 0, b""))
+        seen_s = False
+        seen_a = False
+        while not (seen_s and seen_a):
+            ft, ff, sid, _ = h2_read_frame(sock)
+            if ft == 0x04 and sid == 0 and (ff & 0x01) == 0:
+                seen_s = True
+                sock.sendall(h2_pack_frame(0x04, 0x01, 0, b""))
+            elif ft == 0x04 and sid == 0 and (ff & 0x01) == 1:
+                seen_a = True
+
+    def run_h2_async_suite(sock: socket.socket, authority: str, scheme: str) -> None:
+        h2_handshake(sock)
+
+        # Stream 1: GET /proxy/h2-get?a=1
+        sock.sendall(
+            h2_pack_frame(0x01, 0x05, 1, hpack_encode_get_headers("/proxy/h2-get?a=1", authority, scheme=scheme, auth=auth_hdr))
+        )
+        st1, b1 = h2_collect_stream_response(sock, 1)
+        assert_eq(st1, "200", f"{scheme} h2 GET /proxy/h2-get returns 200")
+        j1 = json.loads(b1.decode("utf-8"))
+        assert_eq(j1["path"], "/h2-get?a=1", f"{scheme} h2 proxy stripped prefix + kept query")
+        assert_eq(j1["xfp"], scheme, f"{scheme} h2 proxy propagated X-Forwarded-Proto")
+
+        # Stream 3: POST /proxy/h2-post (HEADERS + DATA)
+        p_body = b'{"h2_proxy_post":true}'
+        sock.sendall(
+            h2_pack_frame(0x01, 0x04, 3, hpack_encode_post_headers("/proxy/h2-post", authority, len(p_body), scheme=scheme, auth=auth_hdr))
+            + h2_pack_frame(0x00, 0x01, 3, p_body)
+        )
+        st3, b3 = h2_collect_stream_response(sock, 3)
+        assert_eq(st3, "201", f"{scheme} h2 POST /proxy/h2-post returns 201")
+        assert_eq(json.loads(b3.decode("utf-8"))["echo"], p_body.decode("utf-8"), f"{scheme} h2 proxy echoed POST body")
+
+        # Stream 5: GET /fastcgi/h2-get?z=9
+        sock.sendall(
+            h2_pack_frame(0x01, 0x05, 5, hpack_encode_get_headers("/fastcgi/h2-get?z=9", authority, scheme=scheme, auth=auth_hdr))
+        )
+        st5, b5 = h2_collect_stream_response(sock, 5)
+        assert_eq(st5, "200", f"{scheme} h2 GET /fastcgi/h2-get returns 200")
+        j5 = json.loads(b5.decode("utf-8"))
+        assert_eq(j5["serverProtocol"], "HTTP/2.0", f"{scheme} h2 FastCGI reports SERVER_PROTOCOL=HTTP/2.0")
+        assert_eq(j5["pathInfo"], "/h2-get", f"{scheme} h2 FastCGI PATH_INFO")
+        assert_eq(j5["query"], "z=9", f"{scheme} h2 FastCGI QUERY_STRING")
+        assert_eq(j5["https"], "on" if scheme == "https" else "", f"{scheme} h2 FastCGI HTTPS flag")
+
+        # Stream 7: POST /fastcgi/h2-post (HEADERS + DATA)
+        f_body = b'{"h2_fcgi_post":"ok"}'
+        sock.sendall(
+            h2_pack_frame(0x01, 0x04, 7, hpack_encode_post_headers("/fastcgi/h2-post", authority, len(f_body), scheme=scheme, auth=auth_hdr))
+            + h2_pack_frame(0x00, 0x01, 7, f_body)
+        )
+        st7, b7 = h2_collect_stream_response(sock, 7)
+        assert_eq(st7, "201", f"{scheme} h2 POST /fastcgi/h2-post returns 201")
+        assert_eq(json.loads(b7.decode("utf-8"))["echo"], f_body.decode("utf-8"), f"{scheme} h2 FastCGI echoed POST body")
+
+        # Stream 9: Follow-up GET /index.html on SAME multiplexed H2 connection
+        sock.sendall(h2_pack_frame(0x01, 0x05, 9, hpack_encode_get_headers("/index.html", authority, scheme=scheme)))
+        st9, _ = h2_collect_stream_response(sock, 9)
+        assert_eq(st9, "200", f"{scheme} h2 follow-up GET /index.html succeeds on same connection")
+
+    try:
+        # 1. Plaintext h2c async proxy + fastcgi
+        with socket.create_connection(("127.0.0.1", h2_http_port), timeout=5) as s_h2c:
+            run_h2_async_suite(s_h2c, f"127.0.0.1:{h2_http_port}", "http")
+
+        # 2. TLS ALPN h2 async proxy + fastcgi
+        ctx = ssl.create_default_context(cafile=cert_path)
+        ctx.set_alpn_protocols(["h2", "http/1.1"])
+        with socket.create_connection(("127.0.0.1", h2_tls_port), timeout=5) as raw_tls:
+            with ctx.wrap_socket(raw_tls, server_hostname="127.0.0.1") as s_h2:
+                assert_eq(s_h2.selected_alpn_protocol(), "h2", "ALPN negotiates h2 for async suite")
+                run_h2_async_suite(s_h2, f"127.0.0.1:{h2_tls_port}", "https")
+
+        # 3. Unreachable backend 502 on h2c keeps the H2 connection alive for subsequent streams
+        dead_port = pick_free_port()
+        bad_port = pick_free_port()
+        bad_conf = write_test_conf(
+            tmp_dir,
+            bad_port,
+            [
+                "http2.enable = 1",
+                "proxy.enable = 1",
+                'proxy.path = "/proxy"',
+                f'proxy.backend = "127.0.0.1:{dead_port}"',
+            ],
+        )
+        bad_proc = start_she(bad_conf, bad_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+        try:
+            with socket.create_connection(("127.0.0.1", bad_port), timeout=5) as s_bad:
+                h2_handshake(s_bad)
+                s_bad.sendall(
+                    h2_pack_frame(0x01, 0x05, 1, hpack_encode_get_headers("/proxy/down", f"127.0.0.1:{bad_port}", auth=auth_hdr))
+                )
+                st_502, _ = h2_collect_stream_response(s_bad, 1)
+                assert_eq(st_502, "502", "unreachable proxy over h2c returns :status 502")
+
+                s_bad.sendall(
+                    h2_pack_frame(0x01, 0x05, 3, hpack_encode_get_headers("/index.html", f"127.0.0.1:{bad_port}"))
+                )
+                st_ok, _ = h2_collect_stream_response(s_bad, 3)
+                assert_eq(st_ok, "200", "h2c connection stays open after 502 error stream")
+        finally:
+            stop_proc(bad_proc)
+    finally:
+        stop_proc(proc)
+        http_up.shutdown()
+        http_up.server_close()
+        fcgi_up.shutdown()
+        fcgi_up.server_close()
+
+    print("  [PASS] HTTP/2 async Reverse Proxy & FastCGI 1.0 over h2c & TLS ALPN h2 (GET/POST DATA, reuse & 502 recovery)")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SHE E2E Security & Protocol Regression Suite")
     parser.add_argument("--studio-url", default="", help="Optional Studio Express URL (e.g. http://127.0.0.1:3000)")
@@ -1485,6 +1967,8 @@ def main() -> int:
         test_websocket_duplex(tmp_dir)
         test_fastcgi_upstream_gateway(tmp_dir)
         test_http2_h2c_and_alpn_tls(tmp_dir)
+        test_real_openssl_mtls(tmp_dir)
+        test_http2_upstream_proxy_and_fastcgi(tmp_dir)
         if args.studio_url:
             test_studio_control_plane(args.studio_url.rstrip("/"))
 

@@ -470,6 +470,16 @@ typedef struct {
     int goaway_received;
     uint32_t last_stream_id;
     uint32_t peer_max_frame_size;
+    uint32_t peer_initial_window_size;
+    int64_t conn_send_window;
+
+    int async_pending;
+    uint32_t async_stream_id;
+    int async_is_head;
+    int async_orig_ka;
+    she_con_state_t async_orig_state;
+    she_chunkqueue_t *async_orig_wq;
+    she_chunkqueue_t *async_resp_cq;
 
     hpack_dyn_entry_t dyn[SHE_H2_MAX_DYN_ENTRIES];
     size_t dyn_count;
@@ -715,6 +725,8 @@ static she_h2_ctx_t *h2_ctx_create(she_server_t *srv, she_connection_t *con) {
     ctx->srv = srv;
     ctx->con = con;
     ctx->peer_max_frame_size = SHE_H2_DEFAULT_FRAME_SIZE;
+    ctx->peer_initial_window_size = 65535U;
+    ctx->conn_send_window = 65535LL;
     ctx->dyn_max_bytes = SHE_H2_MAX_DYN_TABLE_BYTES;
     return ctx;
 }
@@ -725,6 +737,17 @@ void she_http2_cleanup_connection(she_server_t *srv, she_connection_t *con) {
     she_h2_ctx_t *ctx = (she_h2_ctx_t *)con->h2_ctx;
     con->h2_ctx = NULL;
     con->is_http2 = 0;
+
+    if (ctx->async_pending) {
+        if (con->write_queue == ctx->async_resp_cq && ctx->async_orig_wq) {
+            con->write_queue = ctx->async_orig_wq;
+        }
+        if (ctx->async_resp_cq) {
+            she_chunkqueue_free(ctx->async_resp_cq);
+            ctx->async_resp_cq = NULL;
+        }
+        ctx->async_pending = 0;
+    }
 
     for (size_t i = 0; i < ctx->dyn_count; i++) {
         free(ctx->dyn[i].name);
@@ -1137,7 +1160,18 @@ static int h2_dispatch_stream(she_h2_ctx_t *ctx, she_h2_stream_t *st) {
     } else if (she_connection_run_security_checks(srv, con) == 0) {
         if (she_plugins_call_handle_uri_clean(srv, con) != SHE_HANDLER_FINISHED) {
             she_handler_t hook_res = she_plugins_call_handle_subrequest_start(srv, con);
-            if (hook_res == SHE_HANDLER_GO_ON) {
+            if (hook_res == SHE_HANDLER_FINISHED && (con->proxy_ctx || con->fcgi_ctx)) {
+                /* Async upstream (mod_proxy / mod_fastcgi) took ownership of epoll wait;
+                 * keep con->write_queue pointed at resp_cq until upstream finishes. */
+                ctx->async_pending = 1;
+                ctx->async_stream_id = st->stream_id;
+                ctx->async_is_head = is_head_req;
+                ctx->async_orig_ka = orig_ka;
+                ctx->async_orig_state = orig_state;
+                ctx->async_orig_wq = orig_wq;
+                ctx->async_resp_cq = resp_cq;
+                return 2;
+            } else if (hook_res == SHE_HANDLER_GO_ON) {
                 she_connection_serve_static_response(srv, con);
             } else if (hook_res == SHE_HANDLER_ERROR) {
                 she_generate_error_response(srv, con, 500);
@@ -1163,6 +1197,34 @@ static int h2_dispatch_stream(she_h2_ctx_t *ctx, she_h2_stream_t *st) {
     return 0;
 }
 
+int she_http2_complete_async_stream(she_server_t *srv, she_connection_t *con) {
+    if (!srv || !con || !con->is_http2 || !con->h2_ctx) return 0;
+    she_h2_ctx_t *ctx = (she_h2_ctx_t *)con->h2_ctx;
+    if (!ctx->async_pending) return 0;
+
+    she_chunkqueue_t *resp_cq = ctx->async_resp_cq;
+    con->write_queue = ctx->async_orig_wq;
+    if (resp_cq) {
+        h2_emit_response_from_chunkqueue(ctx, ctx->async_stream_id, ctx->async_is_head, resp_cq);
+        she_chunkqueue_free(resp_cq);
+    }
+
+    she_plugins_call_handle_response_done(srv, con);
+
+    con->keep_alive = ctx->async_orig_ka;
+    con->state = ctx->async_orig_state;
+    she_http_request_reset(&con->request);
+    if (con->request_body) she_buffer_reset(con->request_body);
+
+    ctx->last_stream_id = ctx->async_stream_id;
+    ctx->async_pending = 0;
+    ctx->async_stream_id = 0;
+    ctx->async_orig_wq = NULL;
+    ctx->async_resp_cq = NULL;
+    she_stats_inc_h2_stream(srv);
+    return 0;
+}
+
 /* ---------------- Binary Frame Loop (RFC 9113) ---------------- */
 
 int she_http2_process_buffer(she_server_t *srv, she_connection_t *con) {
@@ -1170,6 +1232,7 @@ int she_http2_process_buffer(she_server_t *srv, she_connection_t *con) {
     if (she_http2_upgrade_connection(srv, con) != 0) return -1;
 
     she_h2_ctx_t *ctx = (she_h2_ctx_t *)con->h2_ctx;
+    if (ctx->async_pending) return 2;
     int queued = 0;
 
     if (!ctx->preface_received) {
@@ -1234,6 +1297,8 @@ int she_http2_process_buffer(she_server_t *srv, she_connection_t *con) {
                         if (id == SHE_H2_SETTINGS_MAX_FRAME_SIZE &&
                             val >= SHE_H2_DEFAULT_FRAME_SIZE && val <= 16777215U) {
                             ctx->peer_max_frame_size = val;
+                        } else if (id == SHE_H2_SETTINGS_INITIAL_WINDOW_SIZE && val <= 0x7FFFFFFFU) {
+                            ctx->peer_initial_window_size = val;
                         }
                     }
                     h2_queue_frame(srv, con->write_queue, SHE_H2_FRAME_SETTINGS,
@@ -1267,11 +1332,21 @@ int she_http2_process_buffer(she_server_t *srv, she_connection_t *con) {
                 }
                 uint32_t inc_be = 0;
                 memcpy(&inc_be, payload, 4);
-                if ((ntohl(inc_be) & 0x7FFFFFFFU) == 0) {
+                uint32_t inc = ntohl(inc_be) & 0x7FFFFFFFU;
+                if (inc == 0) {
                     h2_queue_goaway(ctx, SHE_H2_ERR_PROTOCOL_ERROR);
                     she_buffer_consume(con->read_buf, 9U + flen);
                     con->keep_alive = 0;
                     return -1;
+                }
+                if (sid == 0) {
+                    if (ctx->conn_send_window + (int64_t)inc > 0x7FFFFFFFLL) {
+                        h2_queue_goaway(ctx, SHE_H2_ERR_FLOW_CONTROL_ERROR);
+                        she_buffer_consume(con->read_buf, 9U + flen);
+                        con->keep_alive = 0;
+                        return -1;
+                    }
+                    ctx->conn_send_window += (int64_t)inc;
                 }
                 break;
             }
@@ -1352,6 +1427,10 @@ int she_http2_process_buffer(she_server_t *srv, she_connection_t *con) {
                 if (st->headers_complete && st->end_stream) {
                     int drc = h2_dispatch_stream(ctx, st);
                     h2_release_stream(st);
+                    if (drc == 2) {
+                        she_buffer_consume(con->read_buf, 9U + flen);
+                        return 2;
+                    }
                     if (drc < 0) {
                         h2_queue_goaway(ctx, (uint32_t)(-drc));
                         she_buffer_consume(con->read_buf, 9U + flen);
@@ -1378,6 +1457,10 @@ int she_http2_process_buffer(she_server_t *srv, she_connection_t *con) {
                 if (st->headers_complete && st->end_stream) {
                     int drc = h2_dispatch_stream(ctx, st);
                     h2_release_stream(st);
+                    if (drc == 2) {
+                        she_buffer_consume(con->read_buf, 9U + flen);
+                        return 2;
+                    }
                     if (drc < 0) {
                         h2_queue_goaway(ctx, (uint32_t)(-drc));
                         she_buffer_consume(con->read_buf, 9U + flen);
@@ -1439,6 +1522,10 @@ int she_http2_process_buffer(she_server_t *srv, she_connection_t *con) {
                 if (st->headers_complete && st->end_stream) {
                     int drc = h2_dispatch_stream(ctx, st);
                     h2_release_stream(st);
+                    if (drc == 2) {
+                        she_buffer_consume(con->read_buf, 9U + flen);
+                        return 2;
+                    }
                     if (drc < 0) {
                         h2_queue_goaway(ctx, (uint32_t)(-drc));
                         she_buffer_consume(con->read_buf, 9U + flen);
