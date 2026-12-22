@@ -163,9 +163,12 @@ def write_test_conf(tmp_dir: str, port: int, extra_lines: list[str], bind_ip: st
         "security.rate-limit-rate",
         "security.rate-limit-burst",
     )
+    has_docroot_override = any(l.strip().startswith("server.document-root") for l in extra_lines)
     for line in lines:
         stripped = line.strip()
         if any(stripped.startswith(p) for p in skip_prefixes):
+            continue
+        if has_docroot_override and stripped.startswith("server.document-root"):
             continue
         filtered.append(line)
 
@@ -2645,6 +2648,227 @@ def test_if_range_deflate_qvalue_and_rewrite_query(tmp_dir: str) -> None:
     print("  [PASS] RFC 9110 If-Range, Accept-Encoding q-value negotiation & mod_rewrite query preservation")
 
 
+def test_dirlisting_xss_symlink_and_412_preconditions(tmp_dir: str) -> None:
+    docroot = os.path.join(tmp_dir, "hardened_www")
+    os.makedirs(os.path.join(docroot, "alpha"), exist_ok=True)
+    with open(os.path.join(docroot, "hello.txt"), "w", encoding="utf-8") as f:
+        f.write("hello-she-precondition")
+    with open(os.path.join(docroot, "style.css"), "w", encoding="utf-8") as f:
+        f.write("body { color: #38bdf8; background: #0b0f19; padding: 24px; margin: 0; font-size: 14px; }\n" * 4)
+    with open(os.path.join(docroot, ".secret"), "w", encoding="utf-8") as f:
+        f.write("TOP_SECRET_DO_NOT_LIST")
+    xss_name = "<img src=x onerror=alert(1)>.txt"
+    with open(os.path.join(docroot, xss_name), "w", encoding="utf-8") as f:
+        f.write("xss-payload-name")
+    os.symlink("/etc/passwd", os.path.join(docroot, "escape.txt"))
+
+    http_port = pick_free_port()
+    conf = write_test_conf(
+        tmp_dir,
+        http_port,
+        [
+            f'server.document-root = "{docroot}"',
+            "deflate.enable = 1",
+            "deflate.min-size = 64",
+        ],
+    )
+    proc = start_she(conf, http_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+
+    try:
+        # 1. Hardened directory listing: XSS escaped, dotfiles hidden, symlink hidden, dir sorted first, security headers
+        c_dir, h_dir, b_dir = raw_http_request(
+            http_port,
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_dir, 200, "GET / directory listing returns 200")
+        html = b_dir.decode("utf-8", errors="replace")
+        assert "<img src=x" not in html, "raw XSS filename MUST be HTML-escaped in mod_dirlisting"
+        assert "&lt;img src=x onerror=alert(1)&gt;.txt" in html, "escaped XSS filename must appear safely"
+        assert ".secret" not in html, "dotfiles must be hidden in mod_dirlisting"
+        assert "escape.txt" not in html, "out-of-docroot symlink must be hidden in mod_dirlisting"
+        assert html.find("alpha/") < html.find("hello.txt"), "directories should be sorted before files"
+        assert_eq(h_dir.get("x-content-type-options", "").lower(), "nosniff", "mod_dirlisting emits security headers")
+
+        # 2. Symlink escape out of docroot -> 403 Forbidden
+        c_esc, _, b_esc = raw_http_request(
+            http_port,
+            b"GET /escape.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_esc, 403, "symlink escaping docroot must return 403 Forbidden")
+        assert b"root:" not in b_esc, "symlink escape must never leak /etc/passwd"
+
+        # 3. RFC 9110 If-Match / If-Unmodified-Since -> 412 Precondition Failed
+        c_ok, h_ok, _ = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_ok, 200, "GET /style.css returns 200")
+        etag = h_ok.get("etag", "")
+        assert "accept-encoding" in h_ok.get("vary", "").lower(), "compressible 200 response emits Vary: Accept-Encoding"
+
+        c_412_bad, _, b_412_bad = raw_http_request(
+            http_port,
+            b'GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-Match: "wrong"\r\nConnection: close\r\n\r\n',
+        )
+        assert_eq(c_412_bad, 412, "mismatched If-Match returns 412 Precondition Failed")
+        assert_eq(b_412_bad, b"", "412 response has empty body")
+
+        c_412_w, _, _ = raw_http_request(
+            http_port,
+            f"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-Match: W/{etag}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_412_w, 412, "weak W/ ETag in If-Match returns 412 per RFC 9110 strong comparison")
+
+        c_im_ok, _, _ = raw_http_request(
+            http_port,
+            f"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-Match: {etag}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_im_ok, 200, "matching strong If-Match returns 200")
+
+        c_im_star, _, _ = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-Match: *\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_im_star, 200, "If-Match: * returns 200")
+
+        c_ius_412, _, _ = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-Unmodified-Since: Wed, 01 Jan 2020 00:00:00 GMT\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_ius_412, 412, "stale If-Unmodified-Since returns 412 Precondition Failed")
+
+        # 4. 304 Not Modified carries Vary: Accept-Encoding on compressible resources
+        c_304, h_304, b_304 = raw_http_request(
+            http_port,
+            f"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_304, 304, "matching If-None-Match returns 304")
+        assert_eq(b_304, b"", "304 has empty body")
+        assert "accept-encoding" in h_304.get("vary", "").lower(), "304 on compressible resource carries Vary: Accept-Encoding"
+    finally:
+        stop_proc(proc)
+
+    print("  [PASS] Hardened mod_dirlisting (XSS/dotfiles/sort), symlink escape 403, RFC 9110 412 & 304 Vary")
+
+
+def test_unix_domain_socket_proxy_and_fastcgi(tmp_dir: str) -> None:
+    import socketserver
+
+    proxy_sock = os.path.join(tmp_dir, "proxy.sock")
+    fcgi_sock = os.path.join(tmp_dir, "fcgi.sock")
+
+    class UnixHttpHandler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            data = self.request.recv(4096)
+            if not data:
+                return
+            first_line = data.split(b"\r\n", 1)[0].decode("latin1")
+            body = json.dumps({"uds": True, "engine": "unix-http", "req": first_line}).encode("utf-8")
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+            self.request.sendall(resp)
+
+    class UnixFcgiHandler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            buf = bytearray()
+            params_raw = bytearray()
+            req_id = 1
+            seen_stdin_end = False
+            while not seen_stdin_end:
+                while len(buf) < 8:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                ver, rtype, rid, clen, plen, _ = struct.unpack("!BBHHBB", buf[:8])
+                if ver != 1:
+                    return
+                total = 8 + clen + plen
+                while len(buf) < total:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(chunk)
+                payload = bytes(buf[8 : 8 + clen])
+                del buf[:total]
+                req_id = rid
+                if rtype == 4:
+                    params_raw.extend(payload)
+                elif rtype == 5 and clen == 0:
+                    seen_stdin_end = True
+            params = fcgi_decode_params(bytes(params_raw))
+            body = json.dumps({"uds": True, "engine": "unix-fcgi", "pathInfo": params.get("PATH_INFO", "")}).encode("utf-8")
+            cgi = b"Status: 200 OK\r\nContent-Type: application/json\r\n\r\n" + body
+            end_body = struct.pack("!IB3x", 0, 0)
+            self.request.sendall(
+                fcgi_pack_record(6, req_id, cgi)
+                + fcgi_pack_record(6, req_id, b"")
+                + fcgi_pack_record(3, req_id, end_body)
+            )
+
+    class ThreadingUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+    up_http = ThreadingUnixServer(proxy_sock, UnixHttpHandler)
+    up_fcgi = ThreadingUnixServer(fcgi_sock, UnixFcgiHandler)
+    t_h = threading.Thread(target=up_http.serve_forever, daemon=True)
+    t_f = threading.Thread(target=up_fcgi.serve_forever, daemon=True)
+    t_h.start()
+    t_f.start()
+
+    http_port = pick_free_port()
+    conf = write_test_conf(
+        tmp_dir,
+        http_port,
+        [
+            "proxy.enable = 1",
+            'proxy.path = "/proxy"',
+            f'proxy.backend = "unix:{proxy_sock}"',
+            "fastcgi.enable = 1",
+            'fastcgi.path = "/fastcgi"',
+            f'fastcgi.backend = "unix:{fcgi_sock}"',
+        ],
+    )
+    proc = start_she(conf, http_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+
+    try:
+        # 1. Reverse proxy over Unix domain socket
+        c_p, h_p, b_p = raw_http_request(
+            http_port,
+            f"GET /proxy/uds-check HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_p, 200, "GET /proxy/uds-check over AF_UNIX returns 200")
+        assert_eq(h_p.get("x-proxy-backend", ""), f"unix:{proxy_sock}", "X-Proxy-Backend reports unix: socket")
+        jp = json.loads(b_p.decode("utf-8"))
+        assert_eq(jp.get("engine"), "unix-http", "proxy UDS upstream echoed response")
+        assert "/uds-check" in jp.get("req", ""), "proxy UDS received stripped upstream path"
+
+        # 2. FastCGI 1.0 over Unix domain socket
+        c_f, h_f, b_f = raw_http_request(
+            http_port,
+            f"GET /fastcgi/uds-php HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_f, 200, "GET /fastcgi/uds-php over AF_UNIX returns 200")
+        assert_eq(h_f.get("x-fastcgi-backend", ""), f"unix:{fcgi_sock}", "X-FastCGI-Backend reports unix: socket")
+        jf = json.loads(b_f.decode("utf-8"))
+        assert_eq(jf.get("engine"), "unix-fcgi", "FastCGI UDS upstream echoed response")
+        assert_eq(jf.get("pathInfo"), "/uds-php", "FastCGI UDS received PATH_INFO")
+    finally:
+        stop_proc(proc)
+        up_http.shutdown()
+        up_http.server_close()
+        up_fcgi.shutdown()
+        up_fcgi.server_close()
+
+    print("  [PASS] Unix Domain Socket (AF_UNIX) non-blocking upstreams for mod_proxy & mod_fastcgi")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SHE E2E Security & Protocol Regression Suite")
     parser.add_argument("--studio-url", default="", help="Optional Studio Express URL (e.g. http://127.0.0.1:3000)")
@@ -2672,6 +2896,8 @@ def main() -> int:
         test_etag_304_and_http2_caching(tmp_dir)
         test_fastcgi_load_balancing_and_failover(tmp_dir)
         test_if_range_deflate_qvalue_and_rewrite_query(tmp_dir)
+        test_dirlisting_xss_symlink_and_412_preconditions(tmp_dir)
+        test_unix_domain_socket_proxy_and_fastcgi(tmp_dir)
         if args.studio_url:
             test_studio_control_plane(args.studio_url.rstrip("/"))
 

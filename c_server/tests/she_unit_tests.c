@@ -926,6 +926,79 @@ static void test_if_range_and_deflate_qvalue(void) {
                     "Accept-Encoding: explicit gzip;q=1 overrides wildcard *;q=0");
 }
 
+static void test_unix_socket_backend_parsers(void) {
+    she_proxy_backend_spec_t pspecs[4];
+    int pn = she_proxy_parse_backend_list(
+        " unix:/run/app.sock , unix:///tmp/api.sock , unix:relative.sock , 127.0.0.1:8080 ",
+        pspecs, 4);
+    SHE_TEST_ASSERT(pn == 3, "proxy parser accepts absolute unix: / unix:/// sockets and skips relative path");
+    SHE_TEST_ASSERT(strcmp(pspecs[0].host, "unix:/run/app.sock") == 0 &&
+                    strcmp(pspecs[0].port, "unix") == 0 &&
+                    strcmp(pspecs[0].addr, "unix:/run/app.sock") == 0,
+                    "proxy parser normalizes unix:/run/app.sock");
+    SHE_TEST_ASSERT(strcmp(pspecs[1].host, "unix:/tmp/api.sock") == 0 &&
+                    strcmp(pspecs[1].addr, "unix:/tmp/api.sock") == 0,
+                    "proxy parser collapses unix:///tmp/api.sock to unix:/tmp/api.sock");
+    SHE_TEST_ASSERT(strcmp(pspecs[2].addr, "127.0.0.1:8080") == 0,
+                    "proxy parser mixes unix: and TCP backends in one list");
+
+    she_fcgi_backend_spec_t fspecs[4];
+    int fn = she_fastcgi_parse_backend_list(
+        " unix:/run/php/php-fpm.sock , unix:///tmp/fcgi.sock , unix:bad.sock , [::1]:9000 ",
+        fspecs, 4);
+    SHE_TEST_ASSERT(fn == 3, "FastCGI parser accepts absolute unix: / unix:/// sockets and skips relative path");
+    SHE_TEST_ASSERT(strcmp(fspecs[0].host, "unix:/run/php/php-fpm.sock") == 0 &&
+                    strcmp(fspecs[0].port, "unix") == 0 &&
+                    strcmp(fspecs[0].addr, "unix:/run/php/php-fpm.sock") == 0,
+                    "FastCGI parser normalizes unix:/run/php/php-fpm.sock");
+    SHE_TEST_ASSERT(strcmp(fspecs[1].addr, "unix:/tmp/fcgi.sock") == 0,
+                    "FastCGI parser collapses unix:///tmp/fcgi.sock");
+    SHE_TEST_ASSERT(strcmp(fspecs[2].addr, "[::1]:9000") == 0,
+                    "FastCGI parser mixes unix: and IPv6 TCP backends");
+}
+
+static void test_if_match_and_ius_preconditions(void) {
+    char etag[96] = {0};
+    time_t t_base = (time_t)1700000000;
+    she_format_etag(0x99ULL, 256ULL, t_base, etag, sizeof(etag));
+    char weak_etag[128] = {0};
+    snprintf(weak_etag, sizeof(weak_etag), "W/%s", etag);
+
+    SHE_TEST_ASSERT(she_etag_matches_strong(etag, etag) == 1,
+                    "If-Match strong comparison matches identical strong ETag");
+    SHE_TEST_ASSERT(she_etag_matches_strong(weak_etag, etag) == 0,
+                    "If-Match strong comparison rejects weak W/ ETag");
+    SHE_TEST_ASSERT(she_etag_matches_strong(etag, weak_etag) == 0,
+                    "If-Match strong comparison rejects weak target ETag");
+    SHE_TEST_ASSERT(she_etag_matches_strong("*", etag) == 1,
+                    "If-Match wildcard * matches strong ETag");
+    char list_hdr[256] = {0};
+    snprintf(list_hdr, sizeof(list_hdr), "\"other\", %s, %s", weak_etag, etag);
+    SHE_TEST_ASSERT(she_etag_matches_strong(list_hdr, etag) == 1,
+                    "If-Match matches strong ETag inside comma-separated list");
+    SHE_TEST_ASSERT(she_etag_matches_strong("\"stale\"", etag) == 0,
+                    "If-Match rejects mismatched ETag");
+
+    char d_eq[64] = {0}, d_old[64] = {0}, d_new[64] = {0};
+    struct tm tm;
+    gmtime_r(&t_base, &tm);
+    strftime(d_eq, sizeof(d_eq), "%a, %d %b %Y %H:%M:%S GMT", &tm);
+    time_t t_old = t_base - 60, t_new = t_base + 60;
+    gmtime_r(&t_old, &tm);
+    strftime(d_old, sizeof(d_old), "%a, %d %b %Y %H:%M:%S GMT", &tm);
+    gmtime_r(&t_new, &tm);
+    strftime(d_new, sizeof(d_new), "%a, %d %b %Y %H:%M:%S GMT", &tm);
+
+    SHE_TEST_ASSERT(she_ius_precondition_ok(d_eq, t_base) == 1,
+                    "If-Unmodified-Since passes when mtime equals date");
+    SHE_TEST_ASSERT(she_ius_precondition_ok(d_new, t_base) == 1,
+                    "If-Unmodified-Since passes when mtime is older than date");
+    SHE_TEST_ASSERT(she_ius_precondition_ok(d_old, t_base) == 0,
+                    "If-Unmodified-Since fails (412) when mtime is newer than date");
+    SHE_TEST_ASSERT(she_ius_precondition_ok("bad-date", t_base) == 1,
+                    "If-Unmodified-Since ignores malformed date per RFC 9110 §13.1.4");
+}
+
 static void test_ipv6_addressing_and_host_validation(void) {
     she_security_t *sec = she_security_init(NULL);
     SHE_TEST_ASSERT(sec != NULL, "init security context for IPv6 host check");
@@ -1362,6 +1435,8 @@ int main(void) {
     test_etag_and_conditional_caching();
     test_fastcgi_backend_list_parser();
     test_if_range_and_deflate_qvalue();
+    test_unix_socket_backend_parsers();
+    test_if_match_and_ius_preconditions();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }

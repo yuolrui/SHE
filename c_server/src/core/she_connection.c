@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <arpa/inet.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <strings.h>
 
 #define SHE_READ_CHUNK_SIZE 4096
@@ -181,6 +182,7 @@ static const char *she_http_status_reason(int status) {
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 408: return "Request Timeout";
+        case 412: return "Precondition Failed";
         case 413: return "Payload Too Large";
         case 414: return "URI Too Long";
         case 416: return "Range Not Satisfiable";
@@ -309,6 +311,49 @@ int she_etag_matches(const char *if_none_match, const char *etag) {
     return 0;
 }
 
+int she_etag_matches_strong(const char *if_match, const char *etag) {
+    if (!if_match || !etag || etag[0] == '\0') return 0;
+
+    const char *tgt = etag;
+    size_t tgt_len = strlen(etag);
+    while (tgt_len > 0 && (*tgt == ' ' || *tgt == '\t')) { tgt++; tgt_len--; }
+    while (tgt_len > 0 && (tgt[tgt_len - 1] == ' ' || tgt[tgt_len - 1] == '\t')) { tgt_len--; }
+    /* RFC 9110 §8.8.3.2: strong comparison fails if target ETag is weak */
+    if (tgt_len == 0 || (tgt_len >= 2 && tgt[0] == 'W' && tgt[1] == '/')) return 0;
+
+    const char *p = if_match;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+
+        const char *start = p;
+        int in_quotes = 0;
+        while (*p != '\0') {
+            if (*p == '"') {
+                in_quotes = !in_quotes;
+            } else if (*p == ',' && !in_quotes) {
+                break;
+            }
+            p++;
+        }
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t len = (size_t)(end - start);
+        if (len == 1 && start[0] == '*') {
+            return 1;
+        }
+        if (len >= 2 && start[0] == 'W' && start[1] == '/') {
+            if (*p == ',') p++;
+            continue;
+        }
+        if (len == tgt_len && memcmp(start, tgt, tgt_len) == 0) {
+            return 1;
+        }
+        if (*p == ',') p++;
+    }
+    return 0;
+}
+
 static int parse_http_month(const char *m) {
     static const char *const months[12] = {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -378,6 +423,13 @@ int she_ims_not_modified(const char *ims_hdr, time_t file_mtime) {
     time_t ims_time = 0;
     if (parse_imf_fixdate(ims_hdr, &ims_time) != 0) return 0;
     return (file_mtime <= ims_time) ? 1 : 0;
+}
+
+int she_ius_precondition_ok(const char *ius_hdr, time_t file_mtime) {
+    time_t ius_time = 0;
+    /* RFC 9110 §13.1.4: ignore invalid HTTP-date */
+    if (parse_imf_fixdate(ius_hdr, &ius_time) != 0) return 1;
+    return (file_mtime <= ius_time) ? 1 : 0;
 }
 
 int she_if_range_matches(const char *if_range_hdr, const char *etag, time_t file_mtime) {
@@ -513,6 +565,29 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
         return 0;
     }
 
+    /* Prevent symlink escapes outside the effective document root */
+    {
+        char real_root[PATH_MAX];
+        char real_target[PATH_MAX];
+        if (!realpath(docroot, real_root) || !realpath(full_path, real_target)) {
+            she_generate_error_response(srv, con, 403);
+            she_update_stats_status(srv, 403);
+            con->state = SHE_CON_STATE_RESPONSE_START;
+            return 0;
+        }
+        size_t rlen = strlen(real_root);
+        while (rlen > 1 && real_root[rlen - 1] == '/') rlen--;
+        int inside = (strncmp(real_target, real_root, rlen) == 0 &&
+                      (real_target[rlen] == '\0' || real_target[rlen] == '/' ||
+                       (rlen == 1 && real_root[0] == '/')));
+        if (!inside) {
+            she_generate_error_response(srv, con, 403);
+            she_update_stats_status(srv, 403);
+            con->state = SHE_CON_STATE_RESPONSE_START;
+            return 0;
+        }
+    }
+
     int file_fd = open(full_path, O_RDONLY);
     if (file_fd < 0) {
         she_generate_error_response(srv, con, 403);
@@ -532,6 +607,50 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
     she_get_http_date(st.st_mtime, mod_date, sizeof(mod_date));
     she_format_etag((uint64_t)st.st_ino, (uint64_t)file_size, st.st_mtime, etag, sizeof(etag));
     const char *mime = she_mime_type_get(full_path);
+    int is_compressible = (srv->config.deflate_enabled && she_deflate_is_compressible_mime(mime));
+
+    /* RFC 9110 §13.2.2 Step 1 & 2: If-Match / If-Unmodified-Since -> 412 */
+    {
+        const char *im = she_http_request_get_header(&con->request, "If-Match");
+        const char *ius = she_http_request_get_header(&con->request, "If-Unmodified-Since");
+        int precondition_failed = 0;
+        if (im && im[0] != '\0') {
+            if (!she_etag_matches_strong(im, etag)) {
+                precondition_failed = 1;
+            }
+        } else if (ius && ius[0] != '\0') {
+            if (!she_ius_precondition_ok(ius, st.st_mtime)) {
+                precondition_failed = 1;
+            }
+        }
+        if (precondition_failed) {
+            close(file_fd);
+            con->http_status = 412;
+            she_update_stats_status(srv, 412);
+            she_buffer_reset(con->response_headers);
+            she_chunkqueue_reset(con->write_queue);
+            she_buffer_append_printf(con->response_headers,
+                "HTTP/1.1 412 Precondition Failed\r\n"
+                "Date: %s\r\n"
+                "Server: %s\r\n"
+                "ETag: %s\r\n"
+                "Last-Modified: %s\r\n"
+                "Content-Length: 0\r\n",
+                cur_date,
+                srv->config.server_tag,
+                etag,
+                mod_date);
+            if (srv->security) {
+                she_security_append_headers(srv->security, con);
+            }
+            she_buffer_append_printf(con->response_headers,
+                "Connection: %s\r\n\r\n",
+                con->keep_alive ? "keep-alive" : "close");
+            she_chunkqueue_append_buffer(con->write_queue, con->response_headers);
+            con->state = SHE_CON_STATE_RESPONSE_START;
+            return 0;
+        }
+    }
 
     if (con->request.has_range) {
         const char *if_range = she_http_request_get_header(&con->request, "If-Range");
@@ -600,11 +719,13 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
                 "Date: %s\r\n"
                 "Server: %s\r\n"
                 "ETag: %s\r\n"
-                "Last-Modified: %s\r\n",
+                "Last-Modified: %s\r\n"
+                "%s",
                 cur_date,
                 srv->config.server_tag,
                 etag,
-                mod_date);
+                mod_date,
+                is_compressible ? "Vary: Accept-Encoding\r\n" : "");
             if (srv->security) {
                 she_security_append_headers(srv->security, con);
             }
@@ -627,7 +748,6 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
     /* Dynamic Gzip Compression (mod_deflate) with RFC 9110 q-value negotiation */
     const char *accept_encoding = she_http_request_get_header(&con->request, "Accept-Encoding");
     int client_supports_gzip = she_deflate_accepts_gzip(accept_encoding);
-    int is_compressible = (srv->config.deflate_enabled && she_deflate_is_compressible_mime(mime));
     int min_size = srv->config.deflate_min_size > 0 ? srv->config.deflate_min_size : 128;
     int should_compress = (!is_range && client_supports_gzip && is_compressible &&
                            file_size >= min_size && file_size <= 8 * 1024 * 1024);
@@ -718,6 +838,7 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
             "Date: %s\r\n"
             "Server: %s\r\n"
             "Content-Type: %s\r\n"
+            "%s"
             "Content-Length: %lld\r\n"
             "ETag: %s\r\n"
             "Last-Modified: %s\r\n"
@@ -725,6 +846,7 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
             cur_date,
             srv->config.server_tag,
             mime,
+            is_compressible ? "Vary: Accept-Encoding\r\n" : "",
             (long long)file_size,
             etag,
             mod_date);

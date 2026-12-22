@@ -29,7 +29,8 @@ typedef struct {
 } she_proxy_backend_spec_t;
 
 /* Parses a comma-separated list of upstream endpoints into out[0..max_out-1].
- * Supports IPv4:port, hostname:port, [IPv6]:port, and optional http:// prefix.
+ * Supports IPv4:port, hostname:port, [IPv6]:port, optional http:// prefix,
+ * and Unix Domain Sockets (unix:/path/to.sock or unix:///path/to.sock).
  * Returns the number of valid backends parsed (0 on empty/invalid input). */
 int she_proxy_parse_backend_list(const char *raw_list,
                                  she_proxy_backend_spec_t *out, int max_out);

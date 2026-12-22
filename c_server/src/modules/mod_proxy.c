@@ -13,6 +13,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -219,6 +220,35 @@ void she_proxy_cleanup_connection(she_server_t *srv, she_connection_t *con) {
 
 static int proxy_dial_backend(she_server_t *srv, const char *host, const char *port, int *connected_immediately) {
     if (connected_immediately) *connected_immediately = 0;
+
+    if (host && port && strcmp(port, "unix") == 0 && strncmp(host, "unix:", 5) == 0) {
+        const char *sock_path = host + 5;
+        struct sockaddr_un sun;
+        size_t plen = strlen(sock_path);
+        if (plen == 0 || sock_path[0] != '/' || plen >= sizeof(sun.sun_path)) {
+            return -1;
+        }
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) return -1;
+        if (srv && fd >= srv->max_con_fds) {
+            close(fd);
+            return -1;
+        }
+        memset(&sun, 0, sizeof(sun));
+        sun.sun_family = AF_UNIX;
+        memcpy(sun.sun_path, sock_path, plen + 1);
+        int rc = connect(fd, (struct sockaddr *)&sun, (socklen_t)sizeof(sun));
+        if (rc == 0) {
+            if (connected_immediately) *connected_immediately = 1;
+            return fd;
+        } else if (errno == EINPROGRESS) {
+            if (connected_immediately) *connected_immediately = 0;
+            return fd;
+        }
+        close(fd);
+        return -1;
+    }
+
     struct addrinfo hints;
     struct addrinfo *res = NULL;
     memset(&hints, 0, sizeof(hints));
@@ -312,6 +342,21 @@ int she_proxy_check_timeout(she_server_t *srv, she_connection_t *con, time_t now
 static int parse_backend_host_port(const char *backend, char *host_out, size_t host_sz, char *port_out, size_t port_sz) {
     if (!backend || !*backend || !host_out || !port_out) return -1;
 
+    /* Support Unix Domain Sockets: unix:/abs/path.sock or unix:///abs/path.sock */
+    if (strncasecmp(backend, "unix:", 5) == 0) {
+        const char *path = backend + 5;
+        while (path[0] == '/' && path[1] == '/') path++;
+        if (path[0] != '/') return -1;
+        struct sockaddr_un sun_chk;
+        size_t plen = strlen(path);
+        if (plen < 2 || plen >= sizeof(sun_chk.sun_path)) return -1;
+        if (5 + plen >= host_sz || port_sz < 5) return -1;
+        memcpy(host_out, "unix:", 5);
+        memcpy(host_out + 5, path, plen + 1);
+        memcpy(port_out, "unix", 5);
+        return 0;
+    }
+
     /* Strip optional scheme prefix (e.g. http://) if user supplied one */
     const char *p = backend;
     if (strncasecmp(p, "http://", 7) == 0) {
@@ -362,7 +407,9 @@ static int parse_backend_host_port(const char *backend, char *host_out, size_t h
 
 static void proxy_format_addr(const char *host, const char *port, char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
-    if (strchr(host, ':') != NULL) {
+    if (strcmp(port, "unix") == 0 && strncmp(host, "unix:", 5) == 0) {
+        snprintf(out, out_sz, "%s", host);
+    } else if (strchr(host, ':') != NULL) {
         snprintf(out, out_sz, "[%s]:%s", host, port);
     } else {
         snprintf(out, out_sz, "%s:%s", host, port);
@@ -1249,7 +1296,9 @@ static she_handler_t mod_proxy_subrequest_start(she_server_t *srv, she_connectio
     const char *query = she_buffer_cstr(con->request.uri_query);
     const char *method_str = she_http_method_to_str(con->request.method);
     const char *client_host = she_buffer_cstr(con->request.host);
-    if (!client_host || !*client_host) client_host = backend;
+    if (!client_host || !*client_host) {
+        client_host = (strncasecmp(backend, "unix:", 5) == 0) ? "localhost" : backend;
+    }
 
     she_buffer_append_printf(ctx->send_buf, "%s %s", method_str, upstream_path);
     if (query && *query) {
