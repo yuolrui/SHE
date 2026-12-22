@@ -29,6 +29,92 @@ int she_deflate_is_compressible_mime(const char *mime_type) {
     return 0;
 }
 
+static int parse_qvalue(const char *s, size_t len, double *out_q) {
+    while (len > 0 && (*s == ' ' || *s == '\t')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    if (len == 0 || len > 16) return -1;
+    char buf[20];
+    memcpy(buf, s, len);
+    buf[len] = '\0';
+    char *endp = NULL;
+    double q = strtod(buf, &endp);
+    if (!endp || *endp != '\0' || q < 0.0 || q > 1.0) return -1;
+    *out_q = q;
+    return 0;
+}
+
+int she_deflate_accepts_gzip(const char *accept_encoding) {
+    if (!accept_encoding || accept_encoding[0] == '\0') return 0;
+    int has_gzip = 0;
+    double gzip_q = 0.0;
+    int has_star = 0;
+    double star_q = 0.0;
+
+    const char *p = accept_encoding;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if (end <= start) {
+            if (*p == ',') p++;
+            continue;
+        }
+
+        size_t seg_len = (size_t)(end - start);
+        const char *semi = NULL;
+        for (size_t i = 0; i < seg_len; i++) {
+            if (start[i] == ';') {
+                semi = start + i;
+                break;
+            }
+        }
+        const char *name_end = semi ? semi : end;
+        while (name_end > start && (name_end[-1] == ' ' || name_end[-1] == '\t')) name_end--;
+        size_t nlen = (size_t)(name_end - start);
+
+        double q = 1.0;
+        int valid = 1;
+        if (semi) {
+            const char *param = semi + 1;
+            while (param < end) {
+                while (param < end && (*param == ' ' || *param == '\t' || *param == ';')) param++;
+                if (param >= end) break;
+                const char *pend = param;
+                while (pend < end && *pend != ';') pend++;
+                if ((size_t)(pend - param) >= 2 && (param[0] == 'q' || param[0] == 'Q')) {
+                    const char *eq = param + 1;
+                    while (eq < pend && (*eq == ' ' || *eq == '\t')) eq++;
+                    if (eq < pend && *eq == '=') {
+                        if (parse_qvalue(eq + 1, (size_t)(pend - (eq + 1)), &q) != 0) {
+                            valid = 0;
+                        }
+                    } else {
+                        valid = 0;
+                    }
+                }
+                param = pend;
+            }
+        }
+        if (valid) {
+            if (nlen == 4 && strncasecmp(start, "gzip", 4) == 0) {
+                has_gzip = 1;
+                gzip_q = q;
+            } else if (nlen == 1 && start[0] == '*') {
+                has_star = 1;
+                star_q = q;
+            }
+        }
+        if (*p == ',') p++;
+    }
+
+    if (has_gzip) return (gzip_q > 0.0) ? 1 : 0;
+    if (has_star) return (star_q > 0.0) ? 1 : 0;
+    return 0;
+}
+
 int she_deflate_compress_gzip(const char *in_data, size_t in_len, char **out_data, size_t *out_len) {
     if (!in_data || in_len == 0 || !out_data || !out_len) return -1;
     

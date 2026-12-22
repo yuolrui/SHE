@@ -14,9 +14,27 @@ typedef struct {
 #define MAX_REWRITE_RULES 16
 static she_rewrite_rule_t g_rules[MAX_REWRITE_RULES];
 static size_t g_rule_count = 0;
+static char g_last_rewrite_raw[512];
+static char g_last_redirect_raw[512];
+
+static void html_escape_attr(const char *src, char *dst, size_t dst_sz) {
+    if (!dst || dst_sz == 0) return;
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] != '\0' && j + 7 < dst_sz; i++) {
+        char c = src[i];
+        if (c == '&') { memcpy(dst + j, "&amp;", 5); j += 5; }
+        else if (c == '<') { memcpy(dst + j, "&lt;", 4); j += 4; }
+        else if (c == '>') { memcpy(dst + j, "&gt;", 4); j += 4; }
+        else if (c == '"') { memcpy(dst + j, "&quot;", 6); j += 6; }
+        else { dst[j++] = c; }
+    }
+    dst[j] = '\0';
+}
 
 static void parse_rewrite_rules(const char *rewrite_str, const char *redirect_str) {
     g_rule_count = 0;
+    snprintf(g_last_rewrite_raw, sizeof(g_last_rewrite_raw), "%s", rewrite_str ? rewrite_str : "");
+    snprintf(g_last_redirect_raw, sizeof(g_last_redirect_raw), "%s", redirect_str ? redirect_str : "");
     
     /* 1. Parse internal rewrites: "src=>dst,src2=>dst2" */
     if (rewrite_str && *rewrite_str) {
@@ -100,8 +118,13 @@ static void parse_rewrite_rules(const char *rewrite_str, const char *redirect_st
 
 static she_handler_t mod_rewrite_uri_clean(she_server_t *srv, she_connection_t *con, void *p_data) {
     (void)p_data;
-    if (!srv || !con) return SHE_HANDLER_GO_ON;
-    
+    if (!srv || !con || !srv->config.rewrite_enabled) return SHE_HANDLER_GO_ON;
+
+    if (strcmp(g_last_rewrite_raw, srv->config.rewrite_rules) != 0 ||
+        strcmp(g_last_redirect_raw, srv->config.redirect_rules) != 0) {
+        parse_rewrite_rules(srv->config.rewrite_rules, srv->config.redirect_rules);
+    }
+
     const char *uri = she_buffer_cstr(con->request.uri_path);
     if (!uri) return SHE_HANDLER_GO_ON;
     
@@ -133,16 +156,24 @@ static she_handler_t mod_rewrite_uri_clean(she_server_t *srv, she_connection_t *
                 strftime(date_buf, sizeof(date_buf), "%a, %d %b %Y %H:%M:%S GMT", &tm);
                 
                 const char *reason = (code == 301) ? "Moved Permanently" : "Found";
-                const char *loc = g_rules[i].target;
+                const char *query = con->request.uri_query ? she_buffer_cstr(con->request.uri_query) : NULL;
+                char loc[512];
+                if (query && query[0] != '\0' && strchr(g_rules[i].target, '?') == NULL) {
+                    snprintf(loc, sizeof(loc), "%s?%s", g_rules[i].target, query);
+                } else {
+                    snprintf(loc, sizeof(loc), "%s", g_rules[i].target);
+                }
+                char safe_loc[1024];
+                html_escape_attr(loc, safe_loc, sizeof(safe_loc));
                 
-                char body[512];
+                char body[1536];
                 int blen = snprintf(body, sizeof(body),
                     "<!DOCTYPE html><html><head><title>%d %s</title></head>\n"
                     "<body style=\"font-family:sans-serif;text-align:center;padding:50px;background:#0b0f19;color:#f1f5f9;\">\n"
                     "<h1>%d %s</h1>\n"
                     "<p>The document has moved <a href=\"%s\" style=\"color:#10b981;\">here</a>.</p>\n"
                     "</body></html>\n",
-                    code, reason, code, reason, loc);
+                    code, reason, code, reason, safe_loc);
                     
                 she_buffer_append_printf(con->response_headers,
                     "HTTP/1.1 %d %s\r\n"

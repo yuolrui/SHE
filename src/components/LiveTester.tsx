@@ -61,7 +61,7 @@ const PRESETS = [
     method: 'GET',
     path: '/fastcgi?json=1',
     headers: {},
-    desc: 'mod_fastcgi non-blocking FastCGI 1.0 TCP upstream gateway (set fastcgi.backend) and local frame diagnostics when unconfigured.',
+    desc: 'mod_fastcgi non-blocking FastCGI 1.0 TCP upstream gateway with comma-separated Round-Robin load balancing, passive circuit breaker & GET/HEAD failover.',
   },
   {
     name: 'FastCGI Telemetry (/fastcgi-status)',
@@ -69,7 +69,7 @@ const PRESETS = [
     method: 'GET',
     path: '/fastcgi-status?json=1',
     headers: {},
-    desc: 'Live mod_fastcgi non-blocking epoll upstream counters, active sessions, and configured FastCGI 1.0 backend status.',
+    desc: 'Live mod_fastcgi epoll upstream counters, load_balancer mode, failover/circuit-open stats, and per-backend FastCGI 1.0 health telemetry.',
   },
   {
     name: 'mod_status JSON (/server-status)',
@@ -85,7 +85,7 @@ const PRESETS = [
     method: 'GET',
     path: '/style.css',
     headers: { Range: 'bytes=0-49' },
-    desc: 'Tests HTTP Range header with zero-copy sendfile(2) offset slicing.',
+    desc: 'Tests HTTP Range and RFC 9110 If-Range conditional partial content with zero-copy sendfile(2) offset slicing.',
   },
   {
     name: '304 Not Modified (Cache)',
@@ -117,7 +117,7 @@ const PRESETS = [
     method: 'GET',
     path: '/data.json',
     headers: { 'Accept-Encoding': 'gzip' },
-    desc: 'mod_deflate uses zlib to compress JSON response on-the-fly, returning Content-Encoding: gzip.',
+    desc: 'mod_deflate negotiates RFC 9110 Accept-Encoding q-values and wildcard * before compressing JSON responses with zlib gzip.',
   },
   {
     name: '301 Permanent Redirect (mod_rewrite)',

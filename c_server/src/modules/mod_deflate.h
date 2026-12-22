@@ -18,4 +18,7 @@ int she_deflate_compress_gzip(const char *in_data, size_t in_len, char **out_dat
 /* Check whether a given MIME type is eligible for compression */
 int she_deflate_is_compressible_mime(const char *mime_type);
 
+/* RFC 9110 §12.5.3 Accept-Encoding negotiation for gzip (handles q-values and wildcard *) */
+int she_deflate_accepts_gzip(const char *accept_encoding);
+
 #endif /* MOD_DEFLATE_H */

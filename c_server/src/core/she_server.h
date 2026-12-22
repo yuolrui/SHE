@@ -69,7 +69,8 @@ typedef struct {
     /* FastCGI 1.0 TCP upstream gateway settings (mod_fastcgi) */
     int fastcgi_enabled;
     char fastcgi_path[128];     /* e.g. "/fastcgi" */
-    char fastcgi_backend[128];  /* e.g. "127.0.0.1:9000" (empty = local diagnostic framing mode) */
+    char fastcgi_backend[512];  /* e.g. "127.0.0.1:9000" or comma-separated list */
+    int fastcgi_fail_cooldown_sec; /* Passive circuit-breaker cooldown (default 10s) */
 
     /* HTTP/2 binary framing settings (mod_http2) */
     int http2_enabled;          /* 1 = enable h2c prior-knowledge & TLS ALPN h2 */

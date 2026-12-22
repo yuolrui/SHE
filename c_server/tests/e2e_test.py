@@ -158,6 +158,7 @@ def write_test_conf(tmp_dir: str, port: int, extra_lines: list[str], bind_ip: st
         "fastcgi.enable",
         "fastcgi.path",
         "fastcgi.backend",
+        "fastcgi.fail-cooldown",
         "http2.enable",
         "security.rate-limit-rate",
         "security.rate-limit-burst",
@@ -2431,6 +2432,219 @@ def test_etag_304_and_http2_caching(tmp_dir: str) -> None:
     print("  [PASS] RFC 9110 ETag / If-None-Match / If-Modified-Since -> 304 over HTTP/1.1, gzip & HTTP/2")
 
 
+def test_fastcgi_load_balancing_and_failover(tmp_dir: str) -> None:
+    import socketserver
+
+    def make_fcgi_server(label: str):
+        class FcgiLBHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                buf = bytearray()
+                params_raw = bytearray()
+                req_id = 1
+                seen_stdin_end = False
+                while not seen_stdin_end:
+                    while len(buf) < 8:
+                        chunk = self.request.recv(4096)
+                        if not chunk:
+                            return
+                        buf.extend(chunk)
+                    ver, rtype, rid, clen, plen, _ = struct.unpack("!BBHHBB", buf[:8])
+                    if ver != 1:
+                        return
+                    total = 8 + clen + plen
+                    while len(buf) < total:
+                        chunk = self.request.recv(4096)
+                        if not chunk:
+                            return
+                        buf.extend(chunk)
+                    payload = bytes(buf[8 : 8 + clen])
+                    del buf[:total]
+                    req_id = rid
+                    if rtype == 4:
+                        params_raw.extend(payload)
+                    elif rtype == 5 and clen == 0:
+                        seen_stdin_end = True
+                params = fcgi_decode_params(bytes(params_raw))
+                body_json = json.dumps(
+                    {
+                        "backend": label,
+                        "pathInfo": params.get("PATH_INFO", ""),
+                    }
+                ).encode("utf-8")
+                cgi = (
+                    b"Status: 200 OK\r\n"
+                    b"Content-Type: application/json\r\n\r\n"
+                    + body_json
+                )
+                end_body = struct.pack("!IB3x", 0, 0)
+                resp_wire = (
+                    fcgi_pack_record(6, req_id, cgi)
+                    + fcgi_pack_record(6, req_id, b"")
+                    + fcgi_pack_record(3, req_id, end_body)
+                )
+                try:
+                    self.request.sendall(resp_wire)
+                except OSError:
+                    pass
+
+        class ThreadingTCP(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        return ThreadingTCP(("127.0.0.1", 0), FcgiLBHandler)
+
+    dead_port = pick_free_port()
+    srv1 = make_fcgi_server("fcgi1")
+    srv2 = make_fcgi_server("fcgi2")
+    p1 = srv1.server_address[1]
+    p2 = srv2.server_address[1]
+    t1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+    t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+
+    http_port = pick_free_port()
+    conf = write_test_conf(
+        tmp_dir,
+        http_port,
+        [
+            "fastcgi.enable = 1",
+            'fastcgi.path = "/fastcgi"',
+            f'fastcgi.backend = "127.0.0.1:{dead_port}, 127.0.0.1:{p1}, 127.0.0.1:{p2}"',
+            "fastcgi.fail-cooldown = 5",
+        ],
+    )
+    proc = start_she(conf, http_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+    auth_hdr = basic_auth_header(TEST_USER, TEST_PASS)
+
+    try:
+        hits: dict[str, int] = {}
+        for i in range(6):
+            code, hdrs, body = raw_http_request(
+                http_port,
+                f"GET /fastcgi/lb-{i} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+            )
+            assert_eq(code, 200, f"FastCGI LB req {i} must succeed via failover/healthy pool")
+            be = hdrs.get("x-fastcgi-backend", "")
+            hits[be] = hits.get(be, 0) + 1
+            assert be in (f"127.0.0.1:{p1}", f"127.0.0.1:{p2}"), f"unexpected X-FastCGI-Backend: {be}"
+            data = json.loads(body.decode("utf-8"))
+            assert data.get("backend") in ("fcgi1", "fcgi2"), f"unexpected backend body: {data}"
+
+        assert hits.get(f"127.0.0.1:{p1}", 0) >= 2 and hits.get(f"127.0.0.1:{p2}", 0) >= 2, (
+            f"expected Round-Robin distribution across both healthy FastCGI backends, got {hits}"
+        )
+
+        c_st, _, b_st = raw_http_request(
+            http_port,
+            f"GET /fastcgi-status?json=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_st, 200, "GET /fastcgi-status?json=1 returns 200")
+        j = json.loads(b_st.decode("utf-8"))
+        assert_eq(j.get("load_balancer"), "round-robin", "FastCGI load_balancer reported as round-robin")
+        assert_eq(j.get("fail_cooldown_sec"), 5, "FastCGI fail_cooldown_sec reported as 5")
+        assert j.get("failovers_total", 0) >= 1, f"expected FastCGI failovers_total >= 1, got {j}"
+        assert j.get("circuit_opens_total", 0) >= 1, f"expected FastCGI circuit_opens_total >= 1, got {j}"
+        backends = j.get("backends", [])
+        assert_eq(len(backends), 3, f"expected 3 FastCGI backends in telemetry, got {backends}")
+        assert_eq(backends[0]["healthy"], False, "dead FastCGI backend circuit breaker should be open")
+        assert_eq(backends[1]["healthy"], True, "fcgi1 should remain healthy")
+        assert_eq(backends[2]["healthy"], True, "fcgi2 should remain healthy")
+    finally:
+        stop_proc(proc)
+        srv1.shutdown()
+        srv1.server_close()
+        srv2.shutdown()
+        srv2.server_close()
+
+    print("  [PASS] FastCGI multi-backend Round-Robin LB, passive circuit breaker & GET failover")
+
+
+def test_if_range_deflate_qvalue_and_rewrite_query(tmp_dir: str) -> None:
+    http_port = pick_free_port()
+    conf = write_test_conf(tmp_dir, http_port, ["deflate.enable = 1", "deflate.min-size = 64", "rewrite.enable = 1"])
+    proc = start_she(conf, http_port, env_overrides={"SHE_AUTH_USER": TEST_USER, "SHE_AUTH_PASS": TEST_PASS})
+
+    try:
+        # 1. Baseline GET /style.css
+        c0, h0, b0 = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c0, 200, "baseline GET /style.css returns 200")
+        etag = h0.get("etag", "")
+        last_mod = h0.get("last-modified", "")
+        assert etag and last_mod, "baseline response includes ETag and Last-Modified"
+
+        # 2. If-Range matching strong ETag -> 206 Partial Content
+        c_ir_ok, h_ir_ok, b_ir_ok = raw_http_request(
+            http_port,
+            f"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-9\r\nIf-Range: {etag}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_ir_ok, 206, "If-Range with matching strong ETag returns 206")
+        assert_eq(len(b_ir_ok), 10, "If-Range 206 returns exact 10-byte slice")
+        assert_eq(b_ir_ok, b0[:10], "If-Range 206 matches first 10 bytes of full body")
+        assert "bytes 0-9/" in h_ir_ok.get("content-range", ""), "If-Range 206 includes Content-Range"
+
+        # 3. If-Range with weak W/ ETag -> 200 full body (RFC 9110 §13.1.5)
+        c_ir_w, _, b_ir_w = raw_http_request(
+            http_port,
+            f"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-9\r\nIf-Range: W/{etag}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_ir_w, 200, "If-Range with weak W/ ETag falls back to 200")
+        assert_eq(len(b_ir_w), len(b0), "If-Range weak fallback returns full body")
+
+        # 4. If-Range with stale ETag -> 200 full body
+        c_ir_st, _, b_ir_st = raw_http_request(
+            http_port,
+            b'GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-9\r\nIf-Range: "stale"\r\nConnection: close\r\n\r\n',
+        )
+        assert_eq(c_ir_st, 200, "If-Range with stale ETag falls back to 200")
+        assert_eq(len(b_ir_st), len(b0), "If-Range stale fallback returns full body")
+
+        # 5. If-Range with matching Last-Modified -> 206 Partial Content
+        c_ir_dt, _, b_ir_dt = raw_http_request(
+            http_port,
+            f"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-9\r\nIf-Range: {last_mod}\r\nConnection: close\r\n\r\n".encode("ascii"),
+        )
+        assert_eq(c_ir_dt, 206, "If-Range with matching Last-Modified returns 206")
+        assert_eq(len(b_ir_dt), 10, "If-Range date match returns 10-byte slice")
+
+        # 6. Accept-Encoding q-value negotiation
+        c_q0, h_q0, _ = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip;q=0\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_q0, 200, "gzip;q=0 returns 200")
+        assert_eq(h_q0.get("content-encoding", ""), "", "gzip;q=0 must not return Content-Encoding: gzip")
+
+        c_sub, h_sub, _ = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: mygzip\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_sub, 200, "mygzip returns 200")
+        assert_eq(h_sub.get("content-encoding", ""), "", "mygzip must not trigger gzip compression")
+
+        c_qok, h_qok, _ = raw_http_request(
+            http_port,
+            b"GET /style.css HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: br, gzip;q=0.8\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_qok, 200, "br, gzip;q=0.8 returns 200")
+        assert_eq(h_qok.get("content-encoding", ""), "gzip", "br, gzip;q=0.8 returns Content-Encoding: gzip")
+
+        # 7. mod_rewrite preserves query string on 302 redirect
+        c_rw, h_rw, _ = raw_http_request(
+            http_port,
+            b"GET /guide?ref=e2e HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        assert_eq(c_rw, 302, "GET /guide?ref=e2e returns 302")
+        assert_eq(h_rw.get("location", ""), "/docs/?ref=e2e", "302 redirect preserves query string")
+    finally:
+        stop_proc(proc)
+
+    print("  [PASS] RFC 9110 If-Range, Accept-Encoding q-value negotiation & mod_rewrite query preservation")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SHE E2E Security & Protocol Regression Suite")
     parser.add_argument("--studio-url", default="", help="Optional Studio Express URL (e.g. http://127.0.0.1:3000)")
@@ -2456,6 +2670,8 @@ def main() -> int:
         test_openssl_crl_and_sighup_tls_reload(tmp_dir)
         test_proxy_load_balancing_and_failover(tmp_dir)
         test_etag_304_and_http2_caching(tmp_dir)
+        test_fastcgi_load_balancing_and_failover(tmp_dir)
+        test_if_range_deflate_qvalue_and_rewrite_query(tmp_dir)
         if args.studio_url:
             test_studio_control_plane(args.studio_url.rstrip("/"))
 

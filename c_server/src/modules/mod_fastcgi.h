@@ -61,6 +61,17 @@ int she_fastcgi_check_timeout(she_server_t *srv, she_connection_t *con, time_t n
 int she_fastcgi_encode_param(she_buffer_t *b, const char *name, const char *value);
 int she_fastcgi_build_request_stream(const she_server_t *srv, const she_connection_t *con,
                                      uint16_t request_id, she_buffer_t *out_stream);
+#define SHE_FCGI_MAX_BACKENDS 16
+
+typedef struct {
+    char host[128];
+    char port[16];
+    char addr[152];
+} she_fcgi_backend_spec_t;
+
+int she_fastcgi_parse_backend_list(const char *raw_list,
+                                   she_fcgi_backend_spec_t *out, int max_out);
+
 int she_fastcgi_parse_cgi_response(const char *raw, size_t len,
                                    int *status_out, char *reason_out, size_t reason_max,
                                    char *hdrs_out, size_t hdrs_max,

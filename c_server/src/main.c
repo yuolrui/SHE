@@ -162,6 +162,7 @@ int main(int argc, char *argv[]) {
     config.fastcgi_enabled = 1;
     strcpy(config.fastcgi_path, "/fastcgi");
     config.fastcgi_backend[0] = '\0';
+    config.fastcgi_fail_cooldown_sec = 10;
     config.http2_enabled = 1;
     
     /* Pre-scan -c <conf> so explicit CLI flags always override config file values */

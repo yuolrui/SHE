@@ -128,6 +128,8 @@ int she_config_load_file(she_server_config_t *cfg, const char *filepath) {
             snprintf(cfg->fastcgi_path, sizeof(cfg->fastcgi_path), "%s", val);
         } else if (strcmp(key, "fastcgi.backend") == 0) {
             snprintf(cfg->fastcgi_backend, sizeof(cfg->fastcgi_backend), "%s", val);
+        } else if (strcmp(key, "fastcgi.fail-cooldown") == 0) {
+            cfg->fastcgi_fail_cooldown_sec = atoi(val);
         } else if (strcmp(key, "http2.enable") == 0) {
             cfg->http2_enabled = atoi(val);
         }

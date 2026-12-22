@@ -17,8 +17,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SHE_FCGI_MAX_RESP_BYTES (4 * 1024 * 1024)
-#define SHE_FCGI_READ_BUF_SIZE  8192
+#define SHE_FCGI_MAX_RESP_BYTES     (4 * 1024 * 1024)
+#define SHE_FCGI_READ_BUF_SIZE      8192
+#define SHE_FCGI_DEFAULT_COOLDOWN_S 10
 
 typedef enum {
     SHE_FCGI_STATE_CONNECTING = 0,
@@ -27,7 +28,19 @@ typedef enum {
 } she_fcgi_state_t;
 
 typedef struct {
+    char host[128];
+    char port[16];
+    char addr[152];
+    uint64_t requests;
+    uint64_t errors;
+    time_t unhealthy_until;
+} she_fcgi_backend_t;
+
+typedef struct {
     int upstream_fd;
+    int backend_idx;
+    uint32_t tried_mask;
+    char target_addr[152];
     she_fcgi_state_t state;
     she_server_t *srv;
     she_connection_t *con;
@@ -42,6 +55,12 @@ typedef struct {
     time_t last_activity;
 } she_fcgi_ctx_t;
 
+static she_fcgi_backend_t g_fcgi_backends[SHE_FCGI_MAX_BACKENDS];
+static int g_fcgi_backend_count = 0;
+static char g_fcgi_backends_raw[512];
+static uint32_t g_fcgi_rr_idx = 0;
+static uint64_t g_fcgi_failovers = 0;
+static uint64_t g_fcgi_circuit_opens = 0;
 static uint32_t g_fcgi_active_sessions = 0;
 
 static void append_fcgi_record(she_buffer_t *out, uint8_t type, uint16_t request_id,
@@ -331,6 +350,14 @@ static int parse_fcgi_backend_host_port(const char *backend,
     if (strncasecmp(p, "fastcgi://", 10) == 0) p += 10;
     else if (strncasecmp(p, "tcp://", 6) == 0) p += 6;
 
+    char clean[256];
+    const char *slash = strchr(p, '/');
+    size_t raw_len = slash ? (size_t)(slash - p) : strlen(p);
+    if (raw_len == 0 || raw_len >= sizeof(clean)) return -1;
+    memcpy(clean, p, raw_len);
+    clean[raw_len] = '\0';
+    p = clean;
+
     if (p[0] == '[') {
         const char *cb = strchr(p + 1, ']');
         if (!cb || cb == p + 1) return -1;
@@ -350,7 +377,9 @@ static int parse_fcgi_backend_host_port(const char *backend,
             host_out[hlen] = '\0';
             snprintf(port_out, port_sz, "%s", colon + 1);
         } else {
-            snprintf(host_out, host_sz, "%s", p);
+            size_t plen = strlen(p);
+            if (plen == 0 || plen >= host_sz) return -1;
+            memcpy(host_out, p, plen + 1);
             snprintf(port_out, port_sz, "9000");
         }
     }
@@ -361,6 +390,184 @@ static int parse_fcgi_backend_host_port(const char *backend,
         return -1;
     }
     return 0;
+}
+
+static void fcgi_format_addr(const char *host, const char *port, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    if (strchr(host, ':') != NULL) {
+        snprintf(out, out_sz, "[%s]:%s", host, port);
+    } else {
+        snprintf(out, out_sz, "%s:%s", host, port);
+    }
+}
+
+int she_fastcgi_parse_backend_list(const char *raw_list,
+                                   she_fcgi_backend_spec_t *out, int max_out) {
+    if (!raw_list || !out || max_out <= 0) return 0;
+    int count = 0;
+    const char *p = raw_list;
+    while (*p != '\0' && count < max_out) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (*p == '\0') break;
+        const char *start = p;
+        while (*p != '\0' && *p != ',') p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        size_t len = (size_t)(end - start);
+        if (len == 0 || len >= 256) continue;
+        char token[256];
+        memcpy(token, start, len);
+        token[len] = '\0';
+
+        char host[128] = {0};
+        char port[16] = {0};
+        if (parse_fcgi_backend_host_port(token, host, sizeof(host), port, sizeof(port)) == 0) {
+            snprintf(out[count].host, sizeof(out[count].host), "%s", host);
+            snprintf(out[count].port, sizeof(out[count].port), "%s", port);
+            fcgi_format_addr(host, port, out[count].addr, sizeof(out[count].addr));
+            count++;
+        }
+    }
+    return count;
+}
+
+static void fcgi_sync_backends(const char *raw_list) {
+    const char *src = raw_list ? raw_list : "";
+    if (strcmp(g_fcgi_backends_raw, src) == 0 && (src[0] == '\0' || g_fcgi_backend_count > 0)) {
+        return;
+    }
+    snprintf(g_fcgi_backends_raw, sizeof(g_fcgi_backends_raw), "%s", src);
+    memset(g_fcgi_backends, 0, sizeof(g_fcgi_backends));
+    g_fcgi_backend_count = 0;
+    g_fcgi_rr_idx = 0;
+    if (src[0] == '\0') return;
+
+    she_fcgi_backend_spec_t specs[SHE_FCGI_MAX_BACKENDS];
+    int n = she_fastcgi_parse_backend_list(src, specs, SHE_FCGI_MAX_BACKENDS);
+    for (int i = 0; i < n; i++) {
+        snprintf(g_fcgi_backends[i].host, sizeof(g_fcgi_backends[i].host), "%s", specs[i].host);
+        snprintf(g_fcgi_backends[i].port, sizeof(g_fcgi_backends[i].port), "%s", specs[i].port);
+        snprintf(g_fcgi_backends[i].addr, sizeof(g_fcgi_backends[i].addr), "%s", specs[i].addr);
+    }
+    g_fcgi_backend_count = n;
+}
+
+static int fcgi_fail_cooldown(const she_server_t *srv) {
+    if (srv && srv->config.fastcgi_fail_cooldown_sec > 0) {
+        return srv->config.fastcgi_fail_cooldown_sec;
+    }
+    return SHE_FCGI_DEFAULT_COOLDOWN_S;
+}
+
+static void fcgi_mark_backend_failed(const she_server_t *srv, int idx) {
+    if (idx < 0 || idx >= g_fcgi_backend_count) return;
+    time_t now = time(NULL);
+    int cooldown = fcgi_fail_cooldown(srv);
+    if (g_fcgi_backends[idx].unhealthy_until <= now) {
+        g_fcgi_circuit_opens++;
+    }
+    g_fcgi_backends[idx].errors++;
+    g_fcgi_backends[idx].unhealthy_until = now + cooldown;
+}
+
+static void fcgi_mark_backend_healthy(int idx) {
+    if (idx < 0 || idx >= g_fcgi_backend_count) return;
+    g_fcgi_backends[idx].unhealthy_until = 0;
+}
+
+static int fcgi_pick_next_backend(uint32_t tried_mask) {
+    if (g_fcgi_backend_count <= 0) return -1;
+    time_t now = time(NULL);
+
+    uint32_t start = g_fcgi_rr_idx % (uint32_t)g_fcgi_backend_count;
+    for (int off = 0; off < g_fcgi_backend_count; off++) {
+        int idx = (int)((start + (uint32_t)off) % (uint32_t)g_fcgi_backend_count);
+        if (tried_mask & (1U << (unsigned)idx)) continue;
+        if (g_fcgi_backends[idx].unhealthy_until <= now) {
+            g_fcgi_rr_idx = (uint32_t)((idx + 1) % g_fcgi_backend_count);
+            return idx;
+        }
+    }
+
+    int best = -1;
+    time_t best_until = 0;
+    for (int i = 0; i < g_fcgi_backend_count; i++) {
+        if (tried_mask & (1U << (unsigned)i)) continue;
+        if (best < 0 || g_fcgi_backends[i].unhealthy_until < best_until) {
+            best = i;
+            best_until = g_fcgi_backends[i].unhealthy_until;
+        }
+    }
+    if (best >= 0) {
+        g_fcgi_rr_idx = (uint32_t)((best + 1) % g_fcgi_backend_count);
+    }
+    return best;
+}
+
+static int fcgi_dial_backend(she_server_t *srv, const char *host, const char *port, int *connected_imm_out) {
+    if (connected_imm_out) *connected_imm_out = 0;
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
+        return -1;
+    }
+
+    int ufd = -1;
+    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
+        int fd = socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, rp->ai_protocol);
+        if (fd < 0) continue;
+        if (srv && fd >= srv->max_con_fds) {
+            close(fd);
+            continue;
+        }
+        she_net_set_tcp_nodelay(fd);
+        int rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
+        if (rc == 0) {
+            ufd = fd;
+            if (connected_imm_out) *connected_imm_out = 1;
+            break;
+        } else if (errno == EINPROGRESS) {
+            ufd = fd;
+            if (connected_imm_out) *connected_imm_out = 0;
+            break;
+        }
+        close(fd);
+    }
+    freeaddrinfo(res);
+    return ufd;
+}
+
+static int fcgi_select_and_dial(she_server_t *srv, uint32_t *tried_mask_io,
+                                int count_failover_on_retry, int *idx_out,
+                                int *fd_out, int *connected_imm_out) {
+    int attempts = 0;
+    uint32_t mask = tried_mask_io ? *tried_mask_io : 0;
+    while (1) {
+        int idx = fcgi_pick_next_backend(mask);
+        if (idx < 0) break;
+        mask |= (1U << (unsigned)idx);
+
+        int conn_imm = 0;
+        int ufd = fcgi_dial_backend(srv, g_fcgi_backends[idx].host, g_fcgi_backends[idx].port, &conn_imm);
+        if (ufd >= 0) {
+            if (attempts > 0 || count_failover_on_retry) {
+                g_fcgi_failovers++;
+            }
+            g_fcgi_backends[idx].requests++;
+            if (tried_mask_io) *tried_mask_io = mask;
+            if (idx_out) *idx_out = idx;
+            if (fd_out) *fd_out = ufd;
+            if (connected_imm_out) *connected_imm_out = conn_imm;
+            return 0;
+        }
+        fcgi_mark_backend_failed(srv, idx);
+        attempts++;
+    }
+    if (tried_mask_io) *tried_mask_io = mask;
+    return -1;
 }
 
 static void fcgi_free_ctx(she_fcgi_ctx_t *ctx) {
@@ -405,11 +612,14 @@ static void fcgi_finish_with_error(she_fcgi_ctx_t *ctx, int status) {
     she_server_t *srv = ctx->srv;
     she_connection_t *con = ctx->con;
 
+    if (status == 502 || status == 504) {
+        fcgi_mark_backend_failed(srv, ctx->backend_idx);
+    }
     she_stats_inc_fcgi_err(srv);
     con->fcgi_ctx = NULL;
     fcgi_free_ctx(ctx);
 
-    con->keep_alive = 0;
+    if (!con->is_http2) con->keep_alive = 0;
     she_generate_error_response(srv, con, status);
     she_stats_inc_status(srv, status);
     if (con->is_http2) {
@@ -462,16 +672,20 @@ static void fcgi_finish_with_response(she_fcgi_ctx_t *ctx) {
     char date_buf[64];
     strftime(date_buf, sizeof(date_buf), "%a, %d %b %Y %H:%M:%S GMT", &tm);
 
+    fcgi_mark_backend_healthy(ctx->backend_idx);
+
     she_buffer_append_printf(con->response_headers,
         "HTTP/1.1 %d %s\r\n"
         "Date: %s\r\n"
         "Server: %s\r\n"
         "X-FastCGI-Gateway: SHE-FCGI/1.0\r\n"
+        "X-FastCGI-Backend: %s\r\n"
         "%s"
         "Content-Length: %zu\r\n",
         status, reason[0] ? reason : "OK",
         date_buf,
         srv->config.server_tag,
+        ctx->target_addr[0] ? ctx->target_addr : srv->config.fastcgi_backend,
         cgi_hdrs,
         body_len);
 
@@ -543,6 +757,50 @@ static int fcgi_consume_records(she_fcgi_ctx_t *ctx) {
     return 0;
 }
 
+static void fcgi_fdevent_handler(void *context, int revents);
+
+static int fcgi_try_failover(she_fcgi_ctx_t *ctx) {
+    if (!ctx || !ctx->srv || !ctx->con) return 0;
+    fcgi_mark_backend_failed(ctx->srv, ctx->backend_idx);
+
+    if (ctx->con->request.method != SHE_HTTP_METHOD_GET &&
+        ctx->con->request.method != SHE_HTTP_METHOD_HEAD) {
+        return 0;
+    }
+
+    int new_idx = -1;
+    int new_fd = -1;
+    int conn_imm = 0;
+    if (fcgi_select_and_dial(ctx->srv, &ctx->tried_mask, 1, &new_idx, &new_fd, &conn_imm) != 0) {
+        return 0;
+    }
+
+    if (ctx->upstream_fd >= 0) {
+        she_fdevent_unregister(ctx->srv->ev, ctx->upstream_fd);
+        close(ctx->upstream_fd);
+    }
+    ctx->upstream_fd = new_fd;
+    ctx->backend_idx = new_idx;
+    snprintf(ctx->target_addr, sizeof(ctx->target_addr), "%s", g_fcgi_backends[new_idx].addr);
+    ctx->send_offset = 0;
+    ctx->end_received = 0;
+    ctx->app_status = 0;
+    ctx->protocol_status = 0;
+    she_buffer_reset(ctx->recv_buf);
+    she_buffer_reset(ctx->stdout_buf);
+    she_buffer_reset(ctx->stderr_buf);
+    ctx->state = conn_imm ? SHE_FCGI_STATE_SENDING : SHE_FCGI_STATE_CONNECTING;
+    ctx->last_activity = time(NULL);
+
+    if (she_fdevent_register(ctx->srv->ev, new_fd, fcgi_fdevent_handler, ctx) != 0) {
+        close(new_fd);
+        ctx->upstream_fd = -1;
+        return 0;
+    }
+    she_fdevent_event_set(ctx->srv->ev, new_fd, SHE_FDEVENT_OUT);
+    return 1;
+}
+
 static void fcgi_fdevent_handler(void *context, int revents) {
     she_fcgi_ctx_t *ctx = (she_fcgi_ctx_t *)context;
     if (!ctx || !ctx->srv || !ctx->con) return;
@@ -552,6 +810,7 @@ static void fcgi_fdevent_handler(void *context, int revents) {
             int so_err = 0;
             socklen_t len = sizeof(so_err);
             if (getsockopt(ctx->upstream_fd, SOL_SOCKET, SO_ERROR, &so_err, &len) != 0 || so_err != 0) {
+                if (fcgi_try_failover(ctx)) return;
                 fcgi_finish_with_error(ctx, 502);
                 return;
             }
@@ -575,6 +834,7 @@ static void fcgi_fdevent_handler(void *context, int revents) {
                 she_fdevent_event_set(ctx->srv->ev, ctx->upstream_fd, SHE_FDEVENT_OUT);
                 return;
             } else {
+                if (fcgi_try_failover(ctx)) return;
                 fcgi_finish_with_error(ctx, 502);
                 return;
             }
@@ -607,6 +867,10 @@ static void fcgi_fdevent_handler(void *context, int revents) {
             } else if (n == 0) {
                 int rc = fcgi_consume_records(ctx);
                 if (rc < 0 || !ctx->end_received) {
+                    if (she_buffer_len(ctx->recv_buf) == 0 && she_buffer_len(ctx->stdout_buf) == 0 &&
+                        fcgi_try_failover(ctx)) {
+                        return;
+                    }
                     fcgi_finish_with_error(ctx, 502);
                     return;
                 }
@@ -615,6 +879,10 @@ static void fcgi_fdevent_handler(void *context, int revents) {
             } else {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     break;
+                }
+                if (she_buffer_len(ctx->recv_buf) == 0 && she_buffer_len(ctx->stdout_buf) == 0 &&
+                    fcgi_try_failover(ctx)) {
+                    return;
                 }
                 fcgi_finish_with_error(ctx, 502);
                 return;
@@ -647,20 +915,53 @@ static she_handler_t mod_fastcgi_serve_status_or_diag(she_server_t *srv, she_con
     }
 
     if (is_json || is_status_ep) {
+        fcgi_sync_backends(backend);
+        int cooldown = fcgi_fail_cooldown(srv);
+        time_t now_ts = time(NULL);
         if (is_json) {
             she_buffer_append_printf(body,
                 "{\n"
                 "  \"module\": \"mod_fastcgi\",\n"
                 "  \"protocol\": \"FastCGI/1.0\",\n"
                 "  \"mode\": \"%s\",\n"
+                "  \"load_balancer\": \"round-robin\",\n"
                 "  \"status\": \"%s\",\n"
                 "  \"fastcgi_enabled\": %s,\n"
                 "  \"fastcgi_path\": \"%s\",\n"
                 "  \"fastcgi_backend\": \"%s\",\n"
                 "  \"active_sessions\": %u,\n"
+                "  \"fail_cooldown_sec\": %d,\n"
+                "  \"failovers_total\": %llu,\n"
+                "  \"circuit_opens_total\": %llu,\n"
                 "  \"total_requests\": %llu,\n"
                 "  \"upstream_errors\": %llu,\n"
                 "  \"role\": \"FCGI_RESPONDER\",\n"
+                "  \"backends\": [",
+                mode,
+                srv->config.fastcgi_enabled ? "READY" : "DISABLED",
+                srv->config.fastcgi_enabled ? "true" : "false",
+                fpath,
+                backend[0] ? backend : "unconfigured",
+                g_fcgi_active_sessions,
+                cooldown,
+                (unsigned long long)g_fcgi_failovers,
+                (unsigned long long)g_fcgi_circuit_opens,
+                (unsigned long long)snap.fcgi_requests,
+                (unsigned long long)snap.fcgi_errors);
+            for (int i = 0; i < g_fcgi_backend_count; i++) {
+                time_t rem = (g_fcgi_backends[i].unhealthy_until > now_ts)
+                             ? (g_fcgi_backends[i].unhealthy_until - now_ts) : 0;
+                she_buffer_append_printf(body,
+                    "%s\n    {\"address\": \"%s\", \"healthy\": %s, \"requests\": %llu, \"errors\": %llu, \"cooldown_remaining_sec\": %lld}",
+                    (i == 0) ? "" : ",",
+                    g_fcgi_backends[i].addr,
+                    (rem == 0) ? "true" : "false",
+                    (unsigned long long)g_fcgi_backends[i].requests,
+                    (unsigned long long)g_fcgi_backends[i].errors,
+                    (long long)rem);
+            }
+            she_buffer_append_printf(body,
+                "\n  ],\n"
                 "  \"upstream_framing\": {\n"
                 "    \"record_type\": 1,\n"
                 "    \"record_name\": \"FCGI_BEGIN_REQUEST\",\n"
@@ -674,14 +975,6 @@ static she_handler_t mod_fastcgi_serve_status_or_diag(she_server_t *srv, she_con
                 "    \"REMOTE_ADDR\": \"%s\"\n"
                 "  }\n"
                 "}\n",
-                mode,
-                srv->config.fastcgi_enabled ? "READY" : "DISABLED",
-                srv->config.fastcgi_enabled ? "true" : "false",
-                fpath,
-                backend[0] ? backend : "unconfigured",
-                g_fcgi_active_sessions,
-                (unsigned long long)snap.fcgi_requests,
-                (unsigned long long)snap.fcgi_errors,
                 she_buffer_len(stream),
                 she_http_method_to_str(con->request.method),
                 she_buffer_cstr(con->request.uri_raw),
@@ -808,11 +1101,8 @@ static she_handler_t mod_fastcgi_subrequest_start(she_server_t *srv, she_connect
         return SHE_HANDLER_GO_ON;
     }
 
-    char target_host[128] = {0};
-    char target_port[16] = {0};
-    if (parse_fcgi_backend_host_port(srv->config.fastcgi_backend,
-                                     target_host, sizeof(target_host),
-                                     target_port, sizeof(target_port)) != 0) {
+    fcgi_sync_backends(srv->config.fastcgi_backend);
+    if (g_fcgi_backend_count <= 0) {
         she_stats_inc_fcgi_err(srv);
         if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
@@ -821,45 +1111,12 @@ static she_handler_t mod_fastcgi_subrequest_start(she_server_t *srv, she_connect
         return SHE_HANDLER_FINISHED;
     }
 
-    struct addrinfo hints;
-    struct addrinfo *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(target_host, target_port, &hints, &res) != 0 || !res) {
-        she_stats_inc_fcgi_err(srv);
-        if (!con->is_http2) con->keep_alive = 0;
-        she_generate_error_response(srv, con, 502);
-        she_stats_inc_status(srv, 502);
-        con->state = SHE_CON_STATE_RESPONSE_START;
-        return SHE_HANDLER_FINISHED;
-    }
-
+    uint32_t tried_mask = 0;
+    int backend_idx = -1;
     int ufd = -1;
     int connected_immediately = 0;
-    for (struct addrinfo *rp = res; rp != NULL; rp = rp->ai_next) {
-        int fd = socket(rp->ai_family, rp->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, rp->ai_protocol);
-        if (fd < 0) continue;
-        if (fd >= srv->max_con_fds) {
-            close(fd);
-            continue;
-        }
-        she_net_set_tcp_nodelay(fd);
-        int rc = connect(fd, rp->ai_addr, rp->ai_addrlen);
-        if (rc == 0) {
-            ufd = fd;
-            connected_immediately = 1;
-            break;
-        } else if (errno == EINPROGRESS) {
-            ufd = fd;
-            connected_immediately = 0;
-            break;
-        }
-        close(fd);
-    }
-    freeaddrinfo(res);
 
-    if (ufd < 0) {
+    if (fcgi_select_and_dial(srv, &tried_mask, 0, &backend_idx, &ufd, &connected_immediately) != 0) {
         she_stats_inc_fcgi_err(srv);
         if (!con->is_http2) con->keep_alive = 0;
         she_generate_error_response(srv, con, 502);
@@ -874,6 +1131,9 @@ static she_handler_t mod_fastcgi_subrequest_start(she_server_t *srv, she_connect
         return SHE_HANDLER_ERROR;
     }
     ctx->upstream_fd = ufd;
+    ctx->backend_idx = backend_idx;
+    ctx->tried_mask = tried_mask;
+    snprintf(ctx->target_addr, sizeof(ctx->target_addr), "%s", g_fcgi_backends[backend_idx].addr);
     ctx->state = connected_immediately ? SHE_FCGI_STATE_SENDING : SHE_FCGI_STATE_CONNECTING;
     ctx->srv = srv;
     ctx->con = con;

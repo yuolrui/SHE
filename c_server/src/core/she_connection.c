@@ -329,35 +329,35 @@ static int parse_fixed_digits(const char *s, int n) {
     return val;
 }
 
-int she_ims_not_modified(const char *ims_hdr, time_t file_mtime) {
-    if (!ims_hdr) return 0;
-    const char *p = ims_hdr;
+static int parse_imf_fixdate(const char *hdr, time_t *out_time) {
+    if (!hdr || !out_time) return -1;
+    const char *p = hdr;
     while (*p == ' ' || *p == '\t') p++;
 
     /* Strictly parse RFC 9110 IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT" (29 chars) */
     const char *comma = strchr(p, ',');
-    if (!comma || (size_t)(comma - p) != 3) return 0;
+    if (!comma || (size_t)(comma - p) != 3) return -1;
     p = comma + 1;
-    if (*p != ' ') return 0;
+    if (*p != ' ') return -1;
     p++;
-    if (strlen(p) < 24) return 0;
+    if (strlen(p) < 24) return -1;
 
     int day = parse_fixed_digits(p, 2);
-    if (day < 1 || day > 31 || p[2] != ' ') return 0;
+    if (day < 1 || day > 31 || p[2] != ' ') return -1;
     int mon = parse_http_month(p + 3);
-    if (mon < 0 || p[6] != ' ') return 0;
+    if (mon < 0 || p[6] != ' ') return -1;
     int year = parse_fixed_digits(p + 7, 4);
-    if (year < 1970 || p[11] != ' ') return 0;
+    if (year < 1970 || p[11] != ' ') return -1;
     int hour = parse_fixed_digits(p + 12, 2);
-    if (hour < 0 || hour > 23 || p[14] != ':') return 0;
+    if (hour < 0 || hour > 23 || p[14] != ':') return -1;
     int min = parse_fixed_digits(p + 15, 2);
-    if (min < 0 || min > 59 || p[17] != ':') return 0;
+    if (min < 0 || min > 59 || p[17] != ':') return -1;
     int sec = parse_fixed_digits(p + 18, 2);
-    if (sec < 0 || sec > 60 || strncmp(p + 20, " GMT", 4) != 0) return 0;
+    if (sec < 0 || sec > 60 || strncmp(p + 20, " GMT", 4) != 0) return -1;
 
     const char *tail = p + 24;
     while (*tail == ' ' || *tail == '\t') tail++;
-    if (*tail != '\0') return 0;
+    if (*tail != '\0') return -1;
 
     struct tm tm;
     memset(&tm, 0, sizeof(tm));
@@ -368,9 +368,40 @@ int she_ims_not_modified(const char *ims_hdr, time_t file_mtime) {
     tm.tm_min = min;
     tm.tm_sec = sec;
 
-    time_t ims_time = timegm(&tm);
-    if (ims_time == (time_t)-1) return 0;
+    time_t t = timegm(&tm);
+    if (t == (time_t)-1) return -1;
+    *out_time = t;
+    return 0;
+}
+
+int she_ims_not_modified(const char *ims_hdr, time_t file_mtime) {
+    time_t ims_time = 0;
+    if (parse_imf_fixdate(ims_hdr, &ims_time) != 0) return 0;
     return (file_mtime <= ims_time) ? 1 : 0;
+}
+
+int she_if_range_matches(const char *if_range_hdr, const char *etag, time_t file_mtime) {
+    if (!if_range_hdr || !etag || etag[0] == '\0') return 0;
+    const char *p = if_range_hdr;
+    while (*p == ' ' || *p == '\t') p++;
+    size_t len = strlen(p);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+    if (len == 0) return 0;
+
+    /* RFC 9110 §13.1.5: weak entity-tags MUST NOT match If-Range */
+    if (len >= 2 && p[0] == 'W' && p[1] == '/') {
+        return 0;
+    }
+    if (p[0] == '"') {
+        size_t elen = strlen(etag);
+        return (len == elen && memcmp(p, etag, elen) == 0) ? 1 : 0;
+    }
+
+    time_t ir_time = 0;
+    if (parse_imf_fixdate(if_range_hdr, &ir_time) != 0) {
+        return 0;
+    }
+    return (file_mtime == ir_time) ? 1 : 0;
 }
 
 int she_connection_run_security_checks(she_server_t *srv, she_connection_t *con) {
@@ -496,49 +527,56 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
     off_t range_len = file_size;
     int is_range = 0;
 
-    if (con->request.has_range) {
-        int range_bad = con->request.invalid_range || file_size <= 0;
-        if (!range_bad && con->request.range_start >= 0) {
-            range_start = con->request.range_start;
-            if (range_start >= file_size) {
-                range_bad = 1;
-            } else if (con->request.range_end >= 0) {
-                if (con->request.range_end < range_start) {
-                    range_bad = 1;
-                } else {
-                    off_t eff_end = (con->request.range_end < file_size)
-                                    ? con->request.range_end
-                                    : (file_size - 1);
-                    range_len = eff_end - range_start + 1;
-                }
-            } else {
-                range_len = file_size - range_start;
-            }
-        } else if (!range_bad) {
-            if (con->request.range_end <= 0) {
-                range_bad = 1;
-            } else {
-                range_len = con->request.range_end;
-                if (range_len > file_size) range_len = file_size;
-                range_start = file_size - range_len;
-            }
-        }
-
-        if (range_bad || range_len <= 0) {
-            close(file_fd);
-            she_generate_error_response(srv, con, 416);
-            she_update_stats_status(srv, 416);
-            con->state = SHE_CON_STATE_RESPONSE_START;
-            return 0;
-        }
-        is_range = 1;
-    }
-
     char cur_date[64], mod_date[64], etag[96];
     she_get_http_date(time(NULL), cur_date, sizeof(cur_date));
     she_get_http_date(st.st_mtime, mod_date, sizeof(mod_date));
     she_format_etag((uint64_t)st.st_ino, (uint64_t)file_size, st.st_mtime, etag, sizeof(etag));
     const char *mime = she_mime_type_get(full_path);
+
+    if (con->request.has_range) {
+        const char *if_range = she_http_request_get_header(&con->request, "If-Range");
+        int allow_range = 1;
+        if (if_range && if_range[0] != '\0') {
+            allow_range = she_if_range_matches(if_range, etag, st.st_mtime);
+        }
+        if (allow_range) {
+            int range_bad = con->request.invalid_range || file_size <= 0;
+            if (!range_bad && con->request.range_start >= 0) {
+                range_start = con->request.range_start;
+                if (range_start >= file_size) {
+                    range_bad = 1;
+                } else if (con->request.range_end >= 0) {
+                    if (con->request.range_end < range_start) {
+                        range_bad = 1;
+                    } else {
+                        off_t eff_end = (con->request.range_end < file_size)
+                                        ? con->request.range_end
+                                        : (file_size - 1);
+                        range_len = eff_end - range_start + 1;
+                    }
+                } else {
+                    range_len = file_size - range_start;
+                }
+            } else if (!range_bad) {
+                if (con->request.range_end <= 0) {
+                    range_bad = 1;
+                } else {
+                    range_len = con->request.range_end;
+                    if (range_len > file_size) range_len = file_size;
+                    range_start = file_size - range_len;
+                }
+            }
+
+            if (range_bad || range_len <= 0) {
+                close(file_fd);
+                she_generate_error_response(srv, con, 416);
+                she_update_stats_status(srv, 416);
+                con->state = SHE_CON_STATE_RESPONSE_START;
+                return 0;
+            }
+            is_range = 1;
+        }
+    }
 
     /* RFC 9110 conditional request evaluation (before disk read / gzip) */
     if (!is_range && (con->request.method == SHE_HTTP_METHOD_GET ||
@@ -586,9 +624,9 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
     she_buffer_reset(con->response_headers);
     she_chunkqueue_reset(con->write_queue);
 
-    /* Dynamic Gzip Compression (mod_deflate) */
+    /* Dynamic Gzip Compression (mod_deflate) with RFC 9110 q-value negotiation */
     const char *accept_encoding = she_http_request_get_header(&con->request, "Accept-Encoding");
-    int client_supports_gzip = (accept_encoding && strstr(accept_encoding, "gzip") != NULL);
+    int client_supports_gzip = she_deflate_accepts_gzip(accept_encoding);
     int is_compressible = (srv->config.deflate_enabled && she_deflate_is_compressible_mime(mime));
     int min_size = srv->config.deflate_min_size > 0 ? srv->config.deflate_min_size : 128;
     int should_compress = (!is_range && client_supports_gzip && is_compressible &&

@@ -137,6 +137,7 @@ int she_connection_serve_static_response(she_server_t *srv, she_connection_t *co
 void she_format_etag(uint64_t inode, uint64_t size, time_t mtime, char *out, size_t out_sz);
 int she_etag_matches(const char *if_none_match, const char *etag);
 int she_ims_not_modified(const char *ims_hdr, time_t file_mtime);
+int she_if_range_matches(const char *if_range_hdr, const char *etag, time_t file_mtime);
 
 /* Compatibility macros */
 #define connection_init she_connection_init

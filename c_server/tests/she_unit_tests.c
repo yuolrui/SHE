@@ -18,6 +18,7 @@
 #include "modules/mod_tc_flower.h"
 #include "modules/mod_ssl.h"
 #include "modules/mod_websocket.h"
+#include "modules/mod_deflate.h"
 #include "modules/mod_fastcgi.h"
 #include "modules/mod_http2.h"
 #include "modules/mod_proxy.h"
@@ -855,6 +856,76 @@ static void test_etag_and_conditional_caching(void) {
                     "malformed If-Modified-Since safely returns 0");
 }
 
+static void test_fastcgi_backend_list_parser(void) {
+    she_fcgi_backend_spec_t specs[4];
+    int n = she_fastcgi_parse_backend_list(
+        " 127.0.0.1:9000 , , fastcgi://localhost:9001/php , tcp://10.0.0.2 , [::1]:9003 , bad:99999 ",
+        specs, 4);
+    SHE_TEST_ASSERT(n == 4, "FastCGI backend list parser skips empty/invalid entries and parses 4 valid targets");
+    SHE_TEST_ASSERT(strcmp(specs[0].host, "127.0.0.1") == 0 && strcmp(specs[0].port, "9000") == 0 &&
+                    strcmp(specs[0].addr, "127.0.0.1:9000") == 0,
+                    "parses IPv4:port FastCGI backend cleanly");
+    SHE_TEST_ASSERT(strcmp(specs[1].host, "localhost") == 0 && strcmp(specs[1].port, "9001") == 0 &&
+                    strcmp(specs[1].addr, "localhost:9001") == 0,
+                    "strips fastcgi:// prefix and path from FastCGI backend spec");
+    SHE_TEST_ASSERT(strcmp(specs[2].host, "10.0.0.2") == 0 && strcmp(specs[2].port, "9000") == 0 &&
+                    strcmp(specs[2].addr, "10.0.0.2:9000") == 0,
+                    "strips tcp:// prefix and applies default FastCGI port 9000");
+    SHE_TEST_ASSERT(strcmp(specs[3].host, "::1") == 0 && strcmp(specs[3].port, "9003") == 0 &&
+                    strcmp(specs[3].addr, "[::1]:9003") == 0,
+                    "preserves bracketed IPv6 formatting in FastCGI backend addr");
+    SHE_TEST_ASSERT(she_fastcgi_parse_backend_list("", specs, 4) == 0,
+                    "empty FastCGI backend list returns 0 entries");
+    SHE_TEST_ASSERT(she_fastcgi_parse_backend_list("127.0.0.1:9000,127.0.0.1:9001", specs, 1) == 1,
+                    "FastCGI backend list parser respects max_out bound");
+}
+
+static void test_if_range_and_deflate_qvalue(void) {
+    char etag[96] = {0};
+    time_t t_base = (time_t)1700000000;
+    she_format_etag(0x42ULL, 1024ULL, t_base, etag, sizeof(etag));
+
+    char http_date[64] = {0};
+    struct tm tm;
+    gmtime_r(&t_base, &tm);
+    strftime(http_date, sizeof(http_date), "%a, %d %b %Y %H:%M:%S GMT", &tm);
+
+    char weak_etag[128] = {0};
+    snprintf(weak_etag, sizeof(weak_etag), "W/%s", etag);
+
+    SHE_TEST_ASSERT(she_if_range_matches(etag, etag, t_base) == 1,
+                    "If-Range matches exact strong ETag");
+    SHE_TEST_ASSERT(she_if_range_matches(weak_etag, etag, t_base) == 0,
+                    "If-Range rejects weak W/ ETag per RFC 9110 §13.1.5");
+    SHE_TEST_ASSERT(she_if_range_matches("\"other\"", etag, t_base) == 0,
+                    "If-Range rejects mismatched ETag");
+    SHE_TEST_ASSERT(she_if_range_matches(http_date, etag, t_base) == 1,
+                    "If-Range matches exact IMF-fixdate");
+    SHE_TEST_ASSERT(she_if_range_matches(http_date, etag, t_base + 1) == 0,
+                    "If-Range rejects differing mtime date");
+    SHE_TEST_ASSERT(she_if_range_matches("not-a-date", etag, t_base) == 0,
+                    "If-Range safely rejects malformed date");
+
+    SHE_TEST_ASSERT(she_deflate_accepts_gzip("gzip") == 1,
+                    "Accept-Encoding: gzip accepted");
+    SHE_TEST_ASSERT(she_deflate_accepts_gzip("GZIP") == 1,
+                    "Accept-Encoding: GZIP accepted case-insensitively");
+    SHE_TEST_ASSERT(she_deflate_accepts_gzip("deflate, gzip;q=0.8") == 1,
+                    "Accept-Encoding: deflate, gzip;q=0.8 accepted");
+    SHE_TEST_ASSERT(she_deflate_accepts_gzip("gzip;q=0") == 0,
+                    "Accept-Encoding: gzip;q=0 rejected");
+    SHE_TEST_ASSERT(she_deflate_accepts_gzip("gzip;q=0.000") == 0,
+                    "Accept-Encoding: gzip;q=0.000 rejected");
+    SHE_TEST_ASSERT(she_deflate_accepts_gzip("br, *;q=0") == 0,
+                    "Accept-Encoding: br, *;q=0 rejects gzip");
+    SHE_TEST_ASSERT(she_deflate_accepts_gzip("br, *;q=0.5") == 1,
+                    "Accept-Encoding: br, *;q=0.5 accepts gzip via wildcard");
+    SHE_TEST_ASSERT(she_deflate_accepts_gzip("mygzip") == 0,
+                    "Accept-Encoding: mygzip does not false-match gzip token");
+    SHE_TEST_ASSERT(she_deflate_accepts_gzip("gzip;q=1, *;q=0") == 1,
+                    "Accept-Encoding: explicit gzip;q=1 overrides wildcard *;q=0");
+}
+
 static void test_ipv6_addressing_and_host_validation(void) {
     she_security_t *sec = she_security_init(NULL);
     SHE_TEST_ASSERT(sec != NULL, "init security context for IPv6 host check");
@@ -1289,6 +1360,8 @@ int main(void) {
     test_proxy_chunked_decoder();
     test_proxy_backend_list_parser();
     test_etag_and_conditional_caching();
+    test_fastcgi_backend_list_parser();
+    test_if_range_and_deflate_qvalue();
     printf("[PASS] %d/%d C11 assertions passed cleanly.\n", g_tests_passed, g_tests_run);
     return 0;
 }
